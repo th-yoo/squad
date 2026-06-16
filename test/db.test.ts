@@ -23,3 +23,15 @@ test("openDb enforces UNIQUE(channel_id, seq) on messages", () => {
   ins("m1");
   expect(() => ins("m2")).toThrow(); // same (channel_id, seq)
 });
+
+test("channels table has group_name + master_id and a partial-unique group index", () => {
+  const db = openDb(":memory:");
+  const cols = db.query<{ name: string }, []>("PRAGMA table_info(channels)").all().map((r) => r.name);
+  expect(cols).toContain("group_name");
+  expect(cols).toContain("master_id");
+  // partial-unique: two NULL group_name rooms are allowed; duplicate names are not
+  db.run("INSERT INTO channels (id, kind, next_seq, turn_budget, created_at) VALUES ('a','room',1,20,0)");
+  db.run("INSERT INTO channels (id, kind, next_seq, turn_budget, created_at) VALUES ('b','room',1,20,0)"); // both NULL → ok
+  db.run("INSERT INTO channels (id, kind, group_name, next_seq, turn_budget, created_at) VALUES ('g1','room','team',1,20,0)");
+  expect(() => db.run("INSERT INTO channels (id, kind, group_name, next_seq, turn_budget, created_at) VALUES ('g2','room','team',1,20,0)")).toThrow();
+});
