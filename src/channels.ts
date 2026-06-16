@@ -35,7 +35,7 @@ export function createRoom(db: Database, cfg: ChannelsCfg, name: string, members
 }
 
 export function getOrCreateDm(db: Database, cfg: ChannelsCfg, a: string, b: string): Channel {
-  const [x, y] = [normalizeId(a), normalizeId(b)].sort();
+  const [x, y] = [normalizeId(a), normalizeId(b)].sort() as [string, string];
   const dmKey = `${x}|${y}`;
   const id = `dm_${dmKey}`;
   const tx = db.transaction(() => {

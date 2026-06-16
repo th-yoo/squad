@@ -1,6 +1,8 @@
 import type { Database } from "bun:sqlite";
 import type { Message, NewMessage } from "./types.ts";
 
+export class CrossChannelIdError extends Error {}
+
 function rowToMessage(r: any): Message {
   return {
     id: r.id, channelId: r.channel_id, seq: r.seq, senderId: r.sender_id, ts: r.ts,
@@ -27,7 +29,9 @@ export function appendMessage(db: Database, m: NewMessage): Message {
     if (res.changes === 1) {
       db.run("UPDATE channels SET next_seq = next_seq + 1 WHERE id=?", [m.channelId]);
     }
-    return getMessageById(db, m.id)!;
+    const existing = getMessageById(db, m.id)!;
+    if (existing.channelId !== m.channelId) throw new CrossChannelIdError(m.id);
+    return existing;
   });
   return tx();
 }
