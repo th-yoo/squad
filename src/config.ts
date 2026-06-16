@@ -1,0 +1,39 @@
+export interface Config {
+  bind: string; port: number; dbPath: string; adminToken: string;
+  workdirRoot: string; maxConcurrentSlaves: number; turnBudget: number;
+  pokeFallbackMs: number; spawnRetries: number; spawnTimeoutMs: number;
+  drainGraceMs: number; inboxPeek: number; retentionDays: number;
+  retainMin: number; claudeBin: string; allowedTools: string[]; envDenylist: string[];
+}
+
+function num(v: string | undefined, d: number): number {
+  if (v === undefined || v === "") return d;
+  const n = Number(v); return Number.isFinite(n) ? n : d;
+}
+function list(v: string | undefined, d: string[]): string[] {
+  if (v === undefined || v === "") return d;
+  return v.split(",").map((s) => s.trim()).filter(Boolean);
+}
+
+export function loadConfig(env: Record<string, string | undefined> = process.env): Config {
+  return {
+    bind: env.A2A_BIND ?? "127.0.0.1",
+    port: num(env.A2A_PORT, 4319),
+    dbPath: env.A2A_DB_PATH ?? "a2a.db",
+    adminToken: env.A2A_ADMIN_TOKEN ?? "",
+    workdirRoot: env.A2A_WORKDIR_ROOT ?? process.cwd(),
+    maxConcurrentSlaves: num(env.A2A_MAX_CONCURRENT_SLAVES, 4),
+    turnBudget: num(env.A2A_TURN_BUDGET, 20),
+    pokeFallbackMs: num(env.A2A_POKE_FALLBACK_MS, 30_000),
+    spawnRetries: num(env.A2A_SPAWN_RETRIES, 2),
+    spawnTimeoutMs: num(env.A2A_SPAWN_TIMEOUT_MS, 600_000),
+    drainGraceMs: num(env.A2A_DRAIN_GRACE_MS, 30_000),
+    inboxPeek: num(env.A2A_INBOX_PEEK, 20),
+    retentionDays: num(env.A2A_RETENTION_DAYS, 0),
+    retainMin: num(env.A2A_RETAIN_MIN, 100),
+    claudeBin: env.A2A_CLAUDE_BIN ?? "claude",
+    allowedTools: list(env.A2A_ALLOWED_TOOLS, ["Read", "Write", "Edit", "Bash", "Glob", "Grep"]),
+    envDenylist: list(env.A2A_ENV_DENYLIST,
+      ["LD_PRELOAD", "LD_LIBRARY_PATH", "DYLD_INSERT_LIBRARIES", "NODE_OPTIONS", "PATH"]),
+  };
+}
