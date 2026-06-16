@@ -1,9 +1,11 @@
+import { homedir } from "node:os";
+
 export interface Config {
-  bind: string; port: number; dbPath: string; adminToken: string;
+  home: string; bind: string; port: number; dbPath: string;
   workdirRoot: string; maxConcurrentSlaves: number; turnBudget: number;
   pokeFallbackMs: number; spawnRetries: number; spawnTimeoutMs: number;
-  drainGraceMs: number; inboxPeek: number; retentionDays: number;
-  retainMin: number; claudeBin: string; allowedTools: string[]; envDenylist: string[];
+  drainGraceMs: number; inboxPeek: number; retentionDays: number; retainMin: number;
+  claudeBin: string; permissionMode: string; allowedTools: string[]; envDenylist: string[];
 }
 
 function num(v: string | undefined, d: number): number {
@@ -16,12 +18,16 @@ function list(v: string | undefined, d: string[]): string[] {
 }
 
 export function loadConfig(env: Record<string, string | undefined> = process.env): Config {
+  const home = env.A2A_HOME ?? `${env.HOME ?? homedir()}/.a2a`;
   return {
+    home,
     bind: env.A2A_BIND ?? "127.0.0.1",
     port: num(env.A2A_PORT, 4319),
-    dbPath: env.A2A_DB_PATH ?? "a2a.db",
-    adminToken: env.A2A_ADMIN_TOKEN ?? "",
-    workdirRoot: env.A2A_WORKDIR_ROOT ?? process.cwd(),
+    dbPath: env.A2A_DB_PATH ?? `${home}/a2a.db`,
+    // v2 open-localhost: default to "/" so slaves self-registering from ANY repo pass the cwd
+    // check (validateAgentCard strips the trailing slash → root="" → any absolute cwd allowed).
+    // The env denylist + tool allowlist still apply. Set A2A_WORKDIR_ROOT to tighten.
+    workdirRoot: env.A2A_WORKDIR_ROOT ?? "/",
     maxConcurrentSlaves: num(env.A2A_MAX_CONCURRENT_SLAVES, 4),
     turnBudget: num(env.A2A_TURN_BUDGET, 20),
     pokeFallbackMs: num(env.A2A_POKE_FALLBACK_MS, 30_000),
@@ -32,8 +38,8 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
     retentionDays: num(env.A2A_RETENTION_DAYS, 0),
     retainMin: num(env.A2A_RETAIN_MIN, 100),
     claudeBin: env.A2A_CLAUDE_BIN ?? "claude",
+    permissionMode: env.A2A_PERMISSION_MODE ?? "",
     allowedTools: list(env.A2A_ALLOWED_TOOLS, ["Read", "Write", "Edit", "Bash", "Glob", "Grep"]),
-    envDenylist: list(env.A2A_ENV_DENYLIST,
-      ["LD_PRELOAD", "LD_LIBRARY_PATH", "DYLD_INSERT_LIBRARIES", "NODE_OPTIONS", "PATH"]),
+    envDenylist: list(env.A2A_ENV_DENYLIST, ["LD_PRELOAD", "LD_LIBRARY_PATH", "DYLD_INSERT_LIBRARIES", "NODE_OPTIONS", "PATH"]),
   };
 }
