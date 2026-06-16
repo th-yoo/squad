@@ -74,3 +74,28 @@ export async function main(
 
   return { code: 1, out: `unknown command: ${argv.join(" ")}` };
 }
+
+if (import.meta.main) {
+  const argv = process.argv.slice(2);
+  if (argv[0] === "serve") {
+    const { boot } = await import("../src/index.ts");
+    const { loadConfig } = await import("../src/config.ts");
+    await boot(loadConfig());
+  } else {
+    const { homeFrom, ensureServer } = await import("../src/serverLifecycle.ts");
+    const home = homeFrom(process.env);
+    const baseUrl = await ensureServer(home, {
+      probe: async (port) => { try { return (await fetch(`http://127.0.0.1:${port}/health`)).ok; } catch { return false; } },
+      start: () => { Bun.spawn(["bun", import.meta.path, "serve"], { stdout: "ignore", stderr: "ignore", stdin: "ignore" }).unref(); },
+      waitMs: 5000, sleep: (ms) => new Promise((r) => setTimeout(r, ms)),
+    });
+    const launcher = (r: SpawnReq) => {
+      const prompt = briefText(r.as, r.group);
+      Bun.spawn(["claude", "--output-format", "json", "--session-id", randomUUID(), "--allowedTools", "Bash(a2a:*)", "-p", prompt],
+        { cwd: r.repo, env: { ...process.env, A2A_SERVER_URL: baseUrl, A2A_AGENT_ID: r.as }, stdout: "ignore", stderr: "ignore" }).unref();
+    };
+    const res = await main(argv, { ...process.env, A2A_SERVER_URL: baseUrl }, (req) => fetch(req), launcher);
+    process.stdout.write(res.out + "\n");
+    process.exit(res.code);
+  }
+}
