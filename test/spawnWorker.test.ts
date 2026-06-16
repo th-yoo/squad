@@ -22,3 +22,17 @@ test("buildArgv uses --session-id on first spawn and --resume thereafter", () =>
   expect(resumed).toContain("--resume"); expect(resumed).toContain("sid");
   expect(resumed).not.toContain("--session-id");
 });
+
+test("buildArgv always grants scoped Bash(a2a:*), merges card tools, and adds permission mode", () => {
+  const argv = buildArgv({ agentId: "a", sessionId: null, uuid: "u", prompt: "go", cwd: "/w", env: {}, timeoutMs: 1, claudeBin: "claude", allowedTools: ["Read"], permissionMode: "acceptEdits" });
+  const ti = argv.indexOf("--allowedTools");
+  expect(argv[ti + 1]).toBe("Bash(a2a:*),Read");
+  expect(argv[argv.indexOf("--permission-mode") + 1]).toBe("acceptEdits");
+  expect(argv).not.toContain("--dangerously-skip-permissions");
+});
+
+test("buildArgv grants Bash(a2a:*) with no card tools and omits permission-mode when unset", () => {
+  const argv = buildArgv({ agentId: "a", sessionId: null, uuid: "u", prompt: "go", cwd: "/w", env: {}, timeoutMs: 1, claudeBin: "claude" });
+  expect(argv[argv.indexOf("--allowedTools") + 1]).toBe("Bash(a2a:*)");
+  expect(argv).not.toContain("--permission-mode");
+});

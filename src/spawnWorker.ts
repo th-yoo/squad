@@ -3,6 +3,7 @@ export interface SpawnInput {
   prompt: string; cwd: string; env: Record<string, string>; model?: string;
   allowedTools?: string[]; systemPromptAppend?: string; timeoutMs: number; claudeBin: string;
   onStart?: (pid: number) => void;
+  permissionMode?: string;
 }
 export interface SpawnResult {
   exitCode: number; sessionId: string | null; pid: number | null;
@@ -16,7 +17,11 @@ export function buildArgv(i: SpawnInput): string[] {
   if (i.sessionId) argv.push("--resume", i.sessionId);
   else argv.push("--session-id", i.uuid);
   if (i.model) argv.push("--model", i.model);
-  if (i.allowedTools?.length) argv.push("--allowedTools", i.allowedTools.join(","));
+  // Always grant the scoped ability to call the `a2a` CLI (and nothing else by default),
+  // so a headless slave can talk to the server without a blanket permission bypass (spec §8).
+  const tools = ["Bash(a2a:*)", ...(i.allowedTools ?? [])];
+  argv.push("--allowedTools", tools.join(","));
+  if (i.permissionMode) argv.push("--permission-mode", i.permissionMode);
   if (i.systemPromptAppend) argv.push("--append-system-prompt", i.systemPromptAppend);
   argv.push("-p", i.prompt);
   return argv;
