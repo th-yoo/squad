@@ -1557,9 +1557,14 @@ export class Orchestrator {
     while (this.running.size < this.cfg.maxConcurrentSlaves && this.queue.length > 0) {
       const agentId = this.queue.shift()!;
       this.running.add(agentId);
-      void this.spawnOne(agentId).catch(() => {}).finally(() => {
+      void this.spawnOne(agentId).then((ran) => ran, () => false).then((ran) => {
         this.running.delete(agentId);
-        if (this.spawnable(agentId)) this.enqueue(agentId); // drain-on-exit AND retry (spec §7.2)
+        // Re-enqueue ONLY if we actually ran the worker this round (drain-on-exit AND retry,
+        // spec §7.2). A dropped spawn (no-work or single-flight lock held by an orphan/another
+        // process) returns ran=false → no re-enqueue, so it cannot livelock; an orphan row is
+        // cleared later by reconcile() (spec §8). The agent has just left the running set, so a
+        // direct push is race-free.
+        if (ran && this.spawnable(agentId)) this.queue.push(agentId);
         this.pump();
         this.maybeIdle();
       });
@@ -1572,9 +1577,10 @@ export class Orchestrator {
     }
   }
 
-  private async spawnOne(agentId: string): Promise<void> {
+  /** Returns true iff the worker was actually run (so pump may re-enqueue for drain/retry). */
+  private async spawnOne(agentId: string): Promise<boolean> {
     const a = reg.getAgent(this.db, agentId);
-    if (!a) return;
+    if (!a) return false;
 
     // Acquire single-flight lock + snapshot wake-set atomically (spec §7.1).
     const runId = randomUUID();
@@ -1589,8 +1595,9 @@ export class Orchestrator {
         return w;
       })();
     } catch (e) {
-      if (e instanceof SkipSpawn) return;
-      return; // unique-index violation: already running → drop (drain/retry re-covers)
+      // SkipSpawn (no work) OR unique-index violation (already running → orphan/other process).
+      // Either way we did NOT run the worker → return false so pump does not re-enqueue.
+      return false;
     }
 
     const sessionId = reg.getSessionId(this.db, agentId);
@@ -1626,8 +1633,9 @@ export class Orchestrator {
         this.systemNote(agentId, `agent ${agentId} disabled after ${n} failed spawns`);
       }
     }
-    // NOTE: re-enqueue is decided in pump()'s finally via spawnable(), AFTER this agent
+    // Re-enqueue is decided by pump() (which gates on this `true` return), AFTER this agent
     // leaves the running set — so drain/retry are not swallowed by enqueue dedup.
+    return true;
   }
 
   private systemNote(agentId: string, text: string): void {
