@@ -21,8 +21,11 @@ function migrate(db: Database): void {
     CREATE TABLE IF NOT EXISTS channels (
       id TEXT PRIMARY KEY, kind TEXT NOT NULL, name TEXT,
       dm_key TEXT UNIQUE, next_seq INTEGER NOT NULL DEFAULT 1,
-      turn_budget INTEGER NOT NULL, created_at INTEGER
+      turn_budget INTEGER NOT NULL,
+      group_name TEXT, master_id TEXT,
+      created_at INTEGER
     );
+    CREATE UNIQUE INDEX IF NOT EXISTS chan_group ON channels(group_name) WHERE group_name IS NOT NULL;
     CREATE TABLE IF NOT EXISTS memberships (
       channel_id TEXT, agent_id TEXT, PRIMARY KEY (channel_id, agent_id)
     );
@@ -48,4 +51,8 @@ function migrate(db: Database): void {
     CREATE INDEX IF NOT EXISTS sr_agent ON spawn_runs (agent_id, status);
     CREATE UNIQUE INDEX IF NOT EXISTS sr_one_running ON spawn_runs (agent_id) WHERE status = 'running';
   `);
+  // Idempotent upgrade for a pre-existing channels table (no-op on a fresh db).
+  for (const col of ["group_name TEXT", "master_id TEXT"]) {
+    try { db.exec(`ALTER TABLE channels ADD COLUMN ${col}`); } catch { /* column already exists */ }
+  }
 }
