@@ -14,7 +14,7 @@ test("company→platoon→squad: order refines down, report aggregates up (cross
   const app = buildApp({ db, cfg: cfg as any, orchestrator: orch, sse, now: () => 1 });
 
   const api = (method: string, path: string, as: string, body?: unknown) =>
-    app(new Request("http://x" + path, { method, headers: { "X-A2A-Agent": as, "content-type": "application/json" }, body: body === undefined ? undefined : JSON.stringify(body) }));
+    app(new Request("http://x" + path, { method, headers: { "X-Squad-Agent": as, "content-type": "application/json" }, body: body === undefined ? undefined : JSON.stringify(body) }));
   const reg = (id: string, autoSpawn: boolean) => api("POST", "/agents", id, { id, name: id, spawn: { mode: "resumable", cwd: `/work/${id}` }, autoSpawn });
   const text = (m: any) => (m.content?.text ?? "");
 
@@ -28,7 +28,7 @@ test("company→platoon→squad: order refines down, report aggregates up (cross
   // Fake agents: plt1 refines company orders down to platoon1, and aggregates platoon1 reports up to company.
   // sqd executes platoon1 orders and reports back.
   worker.onRun = async (input) => {
-    const id = input.env.A2A_AGENT_ID!;
+    const id = input.env.SQUAD_AGENT_ID!;
     const inbox = await (await api("GET", "/inbox", id)).json() as any[];
     for (const e of inbox) {
       await api("POST", "/cursors", id, { group: e.group, lastSeq: e.latestSeq });
