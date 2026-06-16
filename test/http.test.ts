@@ -4,86 +4,86 @@ import { Orchestrator } from "../src/orchestrator.ts";
 import { Sse } from "../src/sse.ts";
 import { buildApp } from "../src/http.ts";
 
-const ADMIN = "ADMIN_SECRET";
 function makeApp() {
   const db = freshDb();
   const cfg = {
-    adminToken: ADMIN, turnBudget: 20, inboxPeek: 20,
-    workdirRoot: "/work", allowedTools: ["Read"], envDenylist: ["PATH"],
+    turnBudget: 20, inboxPeek: 20, workdirRoot: "/work",
+    allowedTools: ["Read"], envDenylist: ["PATH"],
     maxConcurrentSlaves: 4, spawnRetries: 2, spawnTimeoutMs: 1000, pokeFallbackMs: 30000,
-    claudeBin: "claude", serverUrl: "http://x",
+    claudeBin: "claude", serverUrl: "http://x", permissionMode: "",
   };
   const worker = new FakeSpawnWorker();
   const sse = new Sse();
   const orch = new Orchestrator(db, cfg as any, worker, new TestClock());
   const app = buildApp({ db, cfg: cfg as any, orchestrator: orch, sse, now: () => 1 });
-  return { db, app, worker, orch, sse };
+  return { db, app, worker, orch };
 }
-const J = (method: string, path: string, token: string | null, body?: unknown) =>
+// req helper: identity via X-A2A-Agent header
+const R = (method: string, path: string, as: string | null, body?: unknown) =>
   new Request("http://x" + path, {
-    method, headers: { ...(token ? { Authorization: `Bearer ${token}` } : {}), "content-type": "application/json" },
+    method, headers: { ...(as ? { "X-A2A-Agent": as } : {}), "content-type": "application/json" },
     body: body === undefined ? undefined : JSON.stringify(body),
   });
 
-async function registerAgent(app: any, id: string, autoSpawn = true) {
-  const res = await app(J("POST", "/agents", ADMIN, { id, name: id, spawn: { mode: "resumable", cwd: `/work/${id}` }, autoSpawn }));
-  return (await res.json()).token as string;
+async function register(app: any, id: string, autoSpawn = true) {
+  return app(R("POST", "/agents", id, { id, name: id, spawn: { mode: "resumable", cwd: `/work/${id}` }, autoSpawn }));
 }
 
-test("admin-only routes reject agent tokens", async () => {
+test("open registration needs no token", async () => {
   const { app } = makeApp();
-  const tok = await registerAgent(app, "w");
-  const res = await app(J("POST", "/channels", tok, { name: "r", members: ["w"] }));
-  expect(res.status).toBe(403);
+  expect((await register(app, "alice")).status).toBe(200);
 });
 
-test("send by a member appends and spawns a cold autoSpawn recipient", async () => {
+test("create group (as master) then a slave joins; send wakes the cold slave", async () => {
   const { app, worker, orch } = makeApp();
-  const bossTok = await registerAgent(app, "boss", false);
-  await registerAgent(app, "w", true);
-  const room = await (await app(J("POST", "/channels", ADMIN, { name: "r", members: ["boss", "w"] }))).json();
-  const send = await app(J("POST", `/channels/${room.id}/messages`, bossTok, { id: "m1", text: "do it" }));
+  await register(app, "boss", false);
+  await register(app, "w", true);
+  await app(R("POST", "/groups", "boss", { name: "team", master: true }));
+  await app(R("POST", "/groups/team/join", "w"));
+  const send = await app(R("POST", "/groups/team/messages", "boss", { id: "m1", text: "do it" }));
   expect(send.status).toBe(200);
   await orch.idle();
-  expect(worker.calls.map((c) => c.agentId)).toEqual(["w"]); // cold autoSpawn → spawned; boss not
+  expect(worker.calls.map((c) => c.agentId)).toEqual(["w"]); // cold autoSpawn slave spawned; boss not
 });
 
-test("send is idempotent on body.id", async () => {
+test("non-member cannot send to a group (403)", async () => {
   const { app } = makeApp();
-  const bossTok = await registerAgent(app, "boss", false);
-  const room = await (await app(J("POST", "/channels", ADMIN, { name: "r", members: ["boss"] }))).json();
-  const a = await (await app(J("POST", `/channels/${room.id}/messages`, bossTok, { id: "m1", text: "x" }))).json();
-  const b = await (await app(J("POST", `/channels/${room.id}/messages`, bossTok, { id: "m1", text: "x" }))).json();
-  expect(b.seq).toBe(a.seq);
+  await register(app, "boss", false);
+  await register(app, "out", false);
+  await app(R("POST", "/groups", "boss", { name: "team", master: true }));
+  expect((await app(R("POST", "/groups/team/messages", "out", { id: "x", text: "hi" }))).status).toBe(403);
 });
 
-test("non-member cannot read a channel (403)", async () => {
+test("send requires identity header (401 without it)", async () => {
   const { app } = makeApp();
-  const outsider = await registerAgent(app, "out", false);
-  const room = await (await app(J("POST", "/channels", ADMIN, { name: "r", members: [] }))).json();
-  const res = await app(J("GET", `/channels/${room.id}/messages?since=0`, outsider));
-  expect(res.status).toBe(403);
+  await register(app, "boss", false);
+  await app(R("POST", "/groups", "boss", { name: "team", master: true }));
+  expect((await app(R("POST", "/groups/team/messages", null, { id: "x", text: "hi" }))).status).toBe(401);
 });
 
-test("cursor advance rejects rollback and phantom; accepts valid", async () => {
+test("inbox reports unread by group name; cursor advance validated", async () => {
   const { app } = makeApp();
-  const bossTok = await registerAgent(app, "boss", false);
-  const wTok = await registerAgent(app, "w", false);
-  const room = await (await app(J("POST", "/channels", ADMIN, { name: "r", members: ["boss", "w"] }))).json();
-  await app(J("POST", `/channels/${room.id}/messages`, bossTok, { id: "m1", text: "x" })); // seq 1
-  expect((await app(J("POST", "/cursors", wTok, { channelId: room.id, lastSeq: 5 }))).status).toBe(400); // phantom
-  expect((await app(J("POST", "/cursors", wTok, { channelId: room.id, lastSeq: 1 }))).status).toBe(200);
-  expect((await app(J("POST", "/cursors", wTok, { channelId: room.id, lastSeq: 0 }))).status).toBe(400); // rollback
+  await register(app, "boss", false);
+  await register(app, "w", false);
+  await app(R("POST", "/groups", "boss", { name: "team", master: true }));
+  await app(R("POST", "/groups/team/join", "w"));
+  await app(R("POST", "/groups/team/messages", "boss", { id: "m1", text: "hello" })); // seq 1
+  const ib = await (await app(R("GET", "/inbox", "w"))).json();
+  expect(ib[0].group).toBe("team");
+  expect(ib[0].unread).toBe(1);
+  expect((await app(R("POST", "/cursors", "w", { group: "team", lastSeq: 9 }))).status).toBe(400); // phantom
+  expect((await app(R("POST", "/cursors", "w", { group: "team", lastSeq: 1 }))).status).toBe(200);
 });
 
-test("GET /agents with an agent token hides internals", async () => {
+test("GET /groups lists groups with members + master", async () => {
   const { app } = makeApp();
-  const tok = await registerAgent(app, "w");
-  const list = await (await app(J("GET", "/agents", tok))).json();
-  expect(list[0]).toEqual({ id: "w", name: "w", description: null, capabilities: [] });
+  await register(app, "boss", false);
+  await app(R("POST", "/groups", "boss", { name: "team", master: true }));
+  const list = await (await app(R("GET", "/groups", "boss"))).json();
+  expect(list).toEqual([{ name: "team", masterId: "boss", members: ["boss"] }]);
 });
 
-test("GET /health is open", async () => {
+test("GET /health is open (no identity)", async () => {
   const { app } = makeApp();
-  expect((await app(J("GET", "/health", null))).status).toBe(200);
+  expect((await app(R("GET", "/health", null))).status).toBe(200);
 });
