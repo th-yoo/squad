@@ -5,11 +5,12 @@ import { Sse } from "./sse.ts";
 import { buildApp } from "./http.ts";
 import { realSpawnWorker } from "./spawnWorker.ts";
 import { pruneOld } from "./retention.ts";
+import { homeFrom, writeRunFiles, clearRunFiles } from "./serverLifecycle.ts";
+import { mkdirSync } from "node:fs";
 
 export function probeClaude(helpOutput: string): boolean {
   return helpOutput.includes("--session-id") && helpOutput.includes("--resume");
 }
-
 async function getClaudeHelp(bin: string): Promise<string> {
   try {
     const p = Bun.spawn([bin, "--help"], { stdout: "pipe", stderr: "pipe" });
@@ -19,7 +20,8 @@ async function getClaudeHelp(bin: string): Promise<string> {
 }
 
 export async function boot(cfg: Config) {
-  if (cfg.adminToken === "") { console.error("A2A_ADMIN_TOKEN is required"); process.exit(1); }
+  const home = homeFrom(process.env);
+  mkdirSync(home.dir, { recursive: true });
   const db = openDb(cfg.dbPath);
   const serverUrl = `http://${cfg.bind}:${cfg.port}`;
   const claudeOk = probeClaude(await getClaudeHelp(cfg.claudeBin));
@@ -27,17 +29,27 @@ export async function boot(cfg: Config) {
 
   const sse = new Sse();
   const orchestrator = new Orchestrator(db, { ...cfg, serverUrl }, realSpawnWorker);
-  const app = buildApp({ db, cfg: { ...cfg, serverUrl }, orchestrator, sse, healthProbe: () => claudeOk });
+  const app = buildApp({ db, cfg: { ...cfg }, orchestrator, sse, healthProbe: () => claudeOk });
 
   orchestrator.reconcile((pid) => { try { process.kill(pid, "SIGKILL"); } catch { /* gone */ } });
 
-  const server = Bun.serve({ hostname: cfg.bind, port: cfg.port, fetch: app, idleTimeout: 0 });
-  console.log(`a2a-server on ${serverUrl}`);
+  let server;
+  try {
+    server = Bun.serve({ hostname: cfg.bind, port: cfg.port, fetch: app, idleTimeout: 0 });
+  } catch {
+    // single-flight loser: another daemon already bound the port. Exit cleanly; the winner serves.
+    console.error(`a2a daemon: ${serverUrl} already in use — another daemon is running. exiting.`);
+    db.close();
+    process.exit(0);
+  }
+  writeRunFiles(home, cfg.port, process.pid);
+  console.log(`a2a-server on ${serverUrl} (home ${home.dir})`);
 
   if (cfg.retentionDays > 0) setInterval(() => pruneOld(db, cfg, Date.now()), 3600_000);
 
   const shutdown = async () => {
     server.stop();
+    clearRunFiles(home);
     await Promise.race([orchestrator.idle(), new Promise((r) => setTimeout(r, cfg.drainGraceMs))]);
     for (const r of db.query<{ pid: number | null }, []>("SELECT pid FROM spawn_runs WHERE status='running'").all()) {
       if (r.pid != null) { try { process.kill(r.pid, "SIGKILL"); } catch { /* gone */ } }

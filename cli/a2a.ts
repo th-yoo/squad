@@ -1,60 +1,105 @@
+#!/usr/bin/env bun
 import { randomUUID } from "node:crypto";
 
 type FetchLike = (req: Request) => Promise<Response>;
-interface CliEnv { A2A_SERVER_URL?: string; A2A_TOKEN?: string; A2A_AGENT_ID?: string; }
+export interface SpawnReq { repo: string; group: string; as: string; }
+type SpawnLike = (r: SpawnReq) => void;
+interface CliEnv { A2A_SERVER_URL?: string; A2A_AGENT_ID?: string; }
 export interface CliResult { code: number; out: string }
 
-function parseFlags(argv: string[]): { positional: string[]; flags: Record<string, string> } {
-  const positional: string[] = []; const flags: Record<string, string> = {};
+function parseFlags(argv: string[]): { positional: string[]; flags: Record<string, string>; bools: Set<string> } {
+  const positional: string[] = []; const flags: Record<string, string> = {}; const bools = new Set<string>();
+  const BOOL = new Set(["master", "autospawn"]);
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i]!;
-    if (a.startsWith("--")) { flags[a.slice(2)] = argv[++i] ?? ""; }
+    if (a.startsWith("--")) { const k = a.slice(2); if (BOOL.has(k)) bools.add(k); else flags[k] = argv[++i] ?? ""; }
     else positional.push(a);
   }
-  return { positional, flags };
+  return { positional, flags, bools };
 }
 
-export async function main(argv: string[], env: CliEnv, fetchImpl: FetchLike = (r) => fetch(r)): Promise<CliResult> {
+const briefText = (as: string, group: string) =>
+  `You are A2A agent "${as}" in group "${group}".\n` +
+  `1. Run: a2a register --as ${as} --group ${group}\n` +
+  `2. Run: a2a inbox   (see unread)\n` +
+  `3. For each group with unread: a2a read --group ${group}   (reads AND advances your cursor)\n` +
+  `4. Do the work, then: a2a send --group ${group} --text "..."   (reply / report)\n` +
+  `Always call a2a read for any group you act on. If you command your own sub-group, ` +
+  `refine the order and a2a send it into that sub-group.`;
+
+export async function main(
+  argv: string[], env: CliEnv,
+  fetchImpl: FetchLike = (r) => fetch(r),
+  spawnImpl: SpawnLike = () => { throw new Error("no launcher"); },
+): Promise<CliResult> {
   const base = env.A2A_SERVER_URL ?? "http://127.0.0.1:4319";
-  const token = env.A2A_TOKEN ?? "";
-  const call = async (method: string, path: string, body?: unknown): Promise<Response> =>
+  const me = env.A2A_AGENT_ID ?? "";
+  const { flags, bools } = parseFlags(argv);
+  const as = flags.as ?? me;
+  const call = (method: string, path: string, body?: unknown): Promise<Response> =>
     fetchImpl(new Request(base + path, {
-      method,
-      headers: { Authorization: `Bearer ${token}`, "content-type": "application/json" },
+      method, headers: { ...(as ? { "X-A2A-Agent": as } : {}), "content-type": "application/json" },
       body: body === undefined ? undefined : JSON.stringify(body),
     }));
-  const ok = (r: Response, out: string): CliResult => ({ code: r.ok ? 0 : 1, out });
-  const dump = async (r: Response): Promise<CliResult> => ok(r, (await r.text()).trim());
+  const dump = async (r: Response): Promise<CliResult> => ({ code: r.ok ? 0 : 1, out: (await r.text()).trim() });
 
-  const [cmd, sub] = argv;
-  const { flags } = parseFlags(argv);
+  const cmd = argv[0];
 
-  if (cmd === "register") return dump(await call("POST", "/agents", JSON.parse(flags.card ?? "{}")));
-  if (cmd === "channel" && sub === "create")
-    return dump(await call("POST", "/channels", { name: flags.name, members: (flags.members ?? "").split(",").filter(Boolean) }));
-  if (cmd === "dm") return dump(await call("POST", "/channels/dm", { a: env.A2A_AGENT_ID, b: argv[1] }));
-  if (cmd === "send")
-    return dump(await call("POST", `/channels/${flags.channel}/messages`,
-      { id: flags.id ?? randomUUID(), text: flags.text, inReplyTo: flags.reply ?? null }));
+  if (cmd === "register") {
+    const card = { id: as, name: as, spawn: { mode: "resumable", cwd: flags.cwd ?? process.cwd() }, autoSpawn: bools.has("master") ? false : true };
+    const a = await call("POST", "/agents", card);
+    if (!a.ok) return dump(a);
+    if (flags.group) await call("POST", "/groups", { name: flags.group, master: bools.has("master") });
+    return { code: 0, out: `registered ${as}${flags.group ? ` in ${flags.group}` : ""}` };
+  }
+  if (cmd === "groups") return dump(await call("GET", "/groups"));
+  if (cmd === "status") return dump(await call("GET", "/health"));
+  if (cmd === "send") return dump(await call("POST", `/groups/${flags.group}/messages`, { id: flags.id ?? randomUUID(), text: flags.text, inReplyTo: flags.reply ?? null }));
   if (cmd === "inbox") return dump(await call("GET", "/inbox"));
-  if (cmd === "fetch") return dump(await call("GET", `/channels/${flags.channel}/messages?since=${flags.since ?? "0"}`));
   if (cmd === "read") {
     const inbox = await (await call("GET", "/inbox")).json() as any[];
-    const entry = inbox.find((e) => e.channelId === flags.channel);
-    if (!entry) return { code: 0, out: "[]" };
-    const all = await (await call("GET", `/channels/${flags.channel}/messages?since=${entry.cursor}`)).text();
-    await call("POST", "/cursors", { channelId: flags.channel, lastSeq: entry.latestSeq });
+    const e = inbox.find((x) => x.group === flags.group);
+    if (!e) {
+      const probe = await call("GET", `/groups/${flags.group}/messages?since=0`);
+      if (!probe.ok) return { code: 1, out: (await probe.text()).trim() };
+      return { code: 0, out: "[]" };
+    }
+    const all = await (await call("GET", `/groups/${flags.group}/messages?since=${e.cursor}`)).text();
+    await call("POST", "/cursors", { group: flags.group, lastSeq: e.latestSeq });
     return { code: 0, out: all.trim() };
   }
-  if (cmd === "watch") return { code: 0, out: `watch ${flags.channel ?? "all"} (stream via GET ${base}/events)` };
-  if (cmd === "budget" && sub === "grant")
-    return dump(await call("POST", "/budget", { channelId: flags.channel, turns: Number(flags.turns ?? "0") }));
+  if (cmd === "spawn") {
+    // Do NOT pre-join the group here — that would seat the launcher's identity into it.
+    // The launched agent self-registers + joins on startup (via its brief / wake prompt).
+    spawnImpl({ repo: flags.repo!, group: flags.group!, as: flags.as! });
+    return { code: 0, out: `spawning ${flags.as} in ${flags.repo} → group ${flags.group}` };
+  }
+  if (cmd === "brief") return { code: 0, out: briefText(flags.as ?? as, flags.group!) };
 
   return { code: 1, out: `unknown command: ${argv.join(" ")}` };
 }
 
 if (import.meta.main) {
-  const res = await main(process.argv.slice(2), process.env as CliEnv);
-  process.stdout.write(res.out + "\n");
-  process.exit(res.code);
+  const argv = process.argv.slice(2);
+  if (argv[0] === "serve") {
+    const { boot } = await import("../src/index.ts");
+    const { loadConfig } = await import("../src/config.ts");
+    await boot(loadConfig());
+  } else {
+    const { homeFrom, ensureServer } = await import("../src/serverLifecycle.ts");
+    const home = homeFrom(process.env);
+    const baseUrl = await ensureServer(home, {
+      probe: async (port) => { try { return (await fetch(`http://127.0.0.1:${port}/health`)).ok; } catch { return false; } },
+      start: () => { Bun.spawn(["bun", import.meta.path, "serve"], { stdout: "ignore", stderr: "ignore", stdin: "ignore" }).unref(); },
+      waitMs: 5000, sleep: (ms) => new Promise((r) => setTimeout(r, ms)),
+    });
+    const launcher = (r: SpawnReq) => {
+      const prompt = briefText(r.as, r.group);
+      Bun.spawn(["claude", "--output-format", "json", "--session-id", randomUUID(), "--allowedTools", "Bash(a2a:*)", "-p", prompt],
+        { cwd: r.repo, env: { ...process.env, A2A_SERVER_URL: baseUrl, A2A_AGENT_ID: r.as }, stdout: "ignore", stderr: "ignore" }).unref();
+    };
+    const res = await main(argv, { ...process.env, A2A_SERVER_URL: baseUrl }, (req) => fetch(req), launcher);
+    process.stdout.write(res.out + "\n");
+    process.exit(res.code);
+  }
 }
