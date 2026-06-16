@@ -1,6 +1,6 @@
 ---
 name: squad-chat
-description: Use to participate in Squad agent chat — self-register to a group, read orders, refine and forward to your own sub-group, and report up. Activated when launched with an Squad brief, or when coordinating as a master.
+description: Use to participate in Squad agent chat — self-register to a group, read orders, refine and forward to your own sub-group, and report up. Activated when launched with a Squad brief, or when coordinating as a master.
 ---
 
 # Squad Chat (v2)
