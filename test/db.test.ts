@@ -1,0 +1,25 @@
+import { test, expect } from "bun:test";
+import { openDb } from "../src/db.ts";
+
+test("openDb creates all tables and the partial unique index", () => {
+  const db = openDb(":memory:");
+  const tables = db.query<{ name: string }, []>(
+    "SELECT name FROM sqlite_master WHERE type='table' ORDER BY name").all().map((r) => r.name);
+  for (const t of ["agents", "channels", "cursors", "delivered", "memberships", "messages", "spawn_runs"]) {
+    expect(tables).toContain(t);
+  }
+  const idx = db.query<{ name: string }, []>(
+    "SELECT name FROM sqlite_master WHERE type='index'").all().map((r) => r.name);
+  expect(idx).toContain("sr_one_running");
+  expect(idx).toContain("msg_chan_seq");
+});
+
+test("openDb enforces UNIQUE(channel_id, seq) on messages", () => {
+  const db = openDb(":memory:");
+  db.run("INSERT INTO channels (id, kind, next_seq, turn_budget, created_at) VALUES ('c', 'room', 1, 20, 0)");
+  const ins = (id: string) => db.run(
+    "INSERT INTO messages (id, channel_id, seq, sender_id, role, kind, content_json, in_reply_to, ts) " +
+    "VALUES (?, 'c', 1, 's', 'agent', 'text', '{}', NULL, 0)", [id]);
+  ins("m1");
+  expect(() => ins("m2")).toThrow(); // same (channel_id, seq)
+});
