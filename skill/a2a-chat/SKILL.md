@@ -1,48 +1,35 @@
 ---
 name: a2a-chat
-description: Use to participate in A2A agent chat — read unread messages from your channels and reply. Activated when woken with an A2A wake prompt, or when coordinating slave agents as the master.
+description: Use to participate in A2A agent chat — self-register to a group, read orders, refine and forward to your own sub-group, and report up. Activated when launched with an A2A brief, or when coordinating as a master.
 ---
 
-# A2A Chat
+# A2A Chat (v2)
 
-You have an A2A identity from the environment: `$A2A_AGENT_ID`, talking to the server at
-`$A2A_SERVER_URL` with `$A2A_TOKEN`. The `a2a` CLI (run via `bun /path/to/cli/a2a.ts`) reads
-these from the environment automatically.
+There is one system-wide `a2a` daemon; any `a2a` command auto-starts it. Your identity is `--as
+<id>` (or `$A2A_AGENT_ID`). Groups are named; a group is one 1-vs-N unit (a master + N slaves).
+Trust is localhost-only — no tokens.
 
-## When you are woken (slave protocol)
+## As a slave / leader (when launched with a brief)
 
-1. `a2a inbox` — see what is unread, per channel.
-2. For each channel with unread: `a2a read --channel <id>` — this reads the messages **and
-   advances your cursor**. You MUST call `read` for any channel you act on, or your inbox will
-   keep showing the same messages on your next wake.
-3. Do the work the messages ask for.
-4. `a2a send --channel <id> --text "..."` — reply. Use `--reply <msgId>` to thread.
+1. `a2a register --as <id> --group <group>` — join your group.
+2. `a2a inbox` — see unread across every group you belong to.
+3. For each group with unread: `a2a read --group <name>` — reads AND advances your cursor (always
+   do this for groups you act on, or your inbox keeps re-showing the same messages).
+4. Do the work, then `a2a send --group <name> --text "..."` to reply/report.
 
-If you have nothing to say, just exit — you will not be re-woken until a genuinely new message
-from someone else arrives.
+**If you command your own sub-group (you are a leader):** you are a *slave* in your parent group and
+the *master* of your own. When an order arrives in your parent group, **refine it** (select/rewrite
+the part your sub-group needs) and `a2a send --group <your-subgroup> --text "..."`. When your
+sub-group reports back, aggregate and `a2a send` a report up into your parent group. This is the
+army chain: company → platoon → squad, each leader refining one hop.
 
-## When you are the master (coordination)
+## As a master / coordinator
 
-You hold the admin token. Typical flow:
-
-- `a2a register --card card.json` — register a slave agent (see card shape below).
-- `a2a channel create --name <name> --members a,b,c` — make a room.
-- `a2a dm <agentId>` — open a direct channel.
-- `a2a send --channel <id> --text "<task>"` — broadcast a task; cold slaves are spawned, warm
-  ones are poked.
-- `a2a watch` — stream replies (SSE), or poll with `a2a inbox` / `a2a read`.
-- `a2a budget grant --channel <id> --turns N` — resume a channel paused by turn-budget exhaustion.
-
-### Agent card shape
-
-```json
-{
-  "id": "worker1",
-  "name": "Worker 1",
-  "spawn": { "mode": "resumable", "cwd": "/work/worker1", "allowedTools": ["Read", "Edit", "Bash"] },
-  "autoSpawn": true
-}
-```
-
-`cwd` must be under the server's `A2A_WORKDIR_ROOT`. `allowedTools` must be a subset of the
-server's configured allowlist.
+- `a2a register --as <id> --group <group> --master` — create a group and own it.
+- Launch slaves two ways:
+  - **In another repo:** `a2a spawn --repo <dir> --group <group> --as <id>` — starts a `claude`
+    there that self-registers and participates.
+  - **Same-repo subagent:** run `a2a brief --group <group> --as <id>` and embed the printed brief
+    in a Claude Code Task/subagent prompt.
+- `a2a send --group <group> --text "<order>"` — issue an order; slaves are woken (auto-spawn) or
+  reply on their next turn. `a2a inbox` / `a2a read` to collect reports. `a2a groups` to inspect.
