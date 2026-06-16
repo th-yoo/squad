@@ -1,0 +1,7 @@
+{
+  "name": "squad-local",
+  "owner": { "name": "Yoo, Taihyung" },
+  "plugins": [
+    { "name": "squad", "source": ".", "description": "squad agent-to-agent chat — local plugin" }
+  ]
+}
