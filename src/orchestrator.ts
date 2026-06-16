@@ -24,11 +24,11 @@ const realClock: OrchestratorClock = {
 class SkipSpawn extends Error {}
 
 export function defaultWakePrompt(agentId: string): string {
-  return `You are A2A agent ${agentId}. New activity arrived in your groups. ` +
-    `Run \`a2a inbox\` to see unread (it lists each group by name). For each group with unread, run ` +
-    `\`a2a read --group <name>\` (reads AND advances your cursor), do the work, then ` +
-    `\`a2a send --group <name> --text "..."\` to reply/report. If you command a sub-group, refine ` +
-    `the order and \`a2a send --group <your-subgroup> --text "..."\` to forward it down.`;
+  return `You are Squad agent ${agentId}. New activity arrived in your groups. ` +
+    `Run \`squad inbox\` to see unread (it lists each group by name). For each group with unread, run ` +
+    `\`squad read --group <name>\` (reads AND advances your cursor), do the work, then ` +
+    `\`squad send --group <name> --text "..."\` to reply/report. If you command a sub-group, refine ` +
+    `the order and \`squad send --group <your-subgroup> --text "..."\` to forward it down.`;
 }
 
 export class Orchestrator {
@@ -155,7 +155,7 @@ export class Orchestrator {
       allowedTools: a.card.spawn.allowedTools, systemPromptAppend: a.card.spawn.systemPromptAppend,
       env: {
         ...(a.card.spawn.env ?? {}),
-        A2A_SERVER_URL: this.cfg.serverUrl, A2A_AGENT_ID: agentId, A2A_TOKEN: token,
+        SQUAD_SERVER_URL: this.cfg.serverUrl, SQUAD_AGENT_ID: agentId, SQUAD_TOKEN: token,
       },
       timeoutMs: this.cfg.spawnTimeoutMs, claudeBin: this.cfg.claudeBin,
       permissionMode: this.cfg.permissionMode,

@@ -18,10 +18,10 @@ function makeApp() {
   const app = buildApp({ db, cfg: cfg as any, orchestrator: orch, sse, now: () => 1 });
   return { db, app, worker, orch };
 }
-// req helper: identity via X-A2A-Agent header
+// req helper: identity via X-Squad-Agent header
 const R = (method: string, path: string, as: string | null, body?: unknown) =>
   new Request("http://x" + path, {
-    method, headers: { ...(as ? { "X-A2A-Agent": as } : {}), "content-type": "application/json" },
+    method, headers: { ...(as ? { "X-Squad-Agent": as } : {}), "content-type": "application/json" },
     body: body === undefined ? undefined : JSON.stringify(body),
   });
 

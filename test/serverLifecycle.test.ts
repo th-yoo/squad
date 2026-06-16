@@ -3,11 +3,11 @@ import { homeFrom, ensureServer, type Home, type EnsureDeps } from "../src/serve
 
 const home = (): Home => homeFrom({ HOME: "/home/u" });
 
-test("homeFrom resolves files under ~/.a2a", () => {
+test("homeFrom resolves files under ~/.squad", () => {
   const h = home();
-  expect(h.dir).toBe("/home/u/.a2a");
-  expect(h.portFile).toBe("/home/u/.a2a/server.port");
-  expect(h.pidFile).toBe("/home/u/.a2a/server.pid");
+  expect(h.dir).toBe("/home/u/.squad");
+  expect(h.portFile).toBe("/home/u/.squad/server.port");
+  expect(h.pidFile).toBe("/home/u/.squad/server.pid");
   expect(h.port).toBe(4319);
 });
 

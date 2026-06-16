@@ -49,7 +49,7 @@ export function buildApp(deps: AppDeps): (req: Request) => Promise<Response> {
 
     // Everything else needs a self-asserted identity (trusted on localhost, spec §5).
     const me = resolveAgent(req.headers);
-    if (!me) return err(401, "missing X-A2A-Agent identity");
+    if (!me) return err(401, "missing X-Squad-Agent identity");
 
     if (method === "POST" && path === "/groups") {
       const b = groupCreateSchema.parse(await body());

@@ -4,7 +4,7 @@ import { randomUUID } from "node:crypto";
 type FetchLike = (req: Request) => Promise<Response>;
 export interface SpawnReq { repo: string; group: string; as: string; }
 type SpawnLike = (r: SpawnReq) => void;
-interface CliEnv { A2A_SERVER_URL?: string; A2A_AGENT_ID?: string; }
+interface CliEnv { SQUAD_SERVER_URL?: string; SQUAD_AGENT_ID?: string; }
 export interface CliResult { code: number; out: string }
 
 function parseFlags(argv: string[]): { positional: string[]; flags: Record<string, string>; bools: Set<string> } {
@@ -19,26 +19,26 @@ function parseFlags(argv: string[]): { positional: string[]; flags: Record<strin
 }
 
 const briefText = (as: string, group: string) =>
-  `You are A2A agent "${as}" in group "${group}".\n` +
-  `1. Run: a2a register --as ${as} --group ${group}\n` +
-  `2. Run: a2a inbox   (see unread)\n` +
-  `3. For each group with unread: a2a read --group ${group}   (reads AND advances your cursor)\n` +
-  `4. Do the work, then: a2a send --group ${group} --text "..."   (reply / report)\n` +
-  `Always call a2a read for any group you act on. If you command your own sub-group, ` +
-  `refine the order and a2a send it into that sub-group.`;
+  `You are Squad agent "${as}" in group "${group}".\n` +
+  `1. Run: squad register --as ${as} --group ${group}\n` +
+  `2. Run: squad inbox   (see unread)\n` +
+  `3. For each group with unread: squad read --group ${group}   (reads AND advances your cursor)\n` +
+  `4. Do the work, then: squad send --group ${group} --text "..."   (reply / report)\n` +
+  `Always call squad read for any group you act on. If you command your own sub-group, ` +
+  `refine the order and squad send it into that sub-group.`;
 
 export async function main(
   argv: string[], env: CliEnv,
   fetchImpl: FetchLike = (r) => fetch(r),
   spawnImpl: SpawnLike = () => { throw new Error("no launcher"); },
 ): Promise<CliResult> {
-  const base = env.A2A_SERVER_URL ?? "http://127.0.0.1:4319";
-  const me = env.A2A_AGENT_ID ?? "";
+  const base = env.SQUAD_SERVER_URL ?? "http://127.0.0.1:4319";
+  const me = env.SQUAD_AGENT_ID ?? "";
   const { flags, bools } = parseFlags(argv);
   const as = flags.as ?? me;
   const call = (method: string, path: string, body?: unknown): Promise<Response> =>
     fetchImpl(new Request(base + path, {
-      method, headers: { ...(as ? { "X-A2A-Agent": as } : {}), "content-type": "application/json" },
+      method, headers: { ...(as ? { "X-Squad-Agent": as } : {}), "content-type": "application/json" },
       body: body === undefined ? undefined : JSON.stringify(body),
     }));
   const dump = async (r: Response): Promise<CliResult> => ({ code: r.ok ? 0 : 1, out: (await r.text()).trim() });
@@ -95,10 +95,10 @@ if (import.meta.main) {
     });
     const launcher = (r: SpawnReq) => {
       const prompt = briefText(r.as, r.group);
-      Bun.spawn(["claude", "--output-format", "json", "--session-id", randomUUID(), "--allowedTools", "Bash(a2a:*)", "-p", prompt],
-        { cwd: r.repo, env: { ...process.env, A2A_SERVER_URL: baseUrl, A2A_AGENT_ID: r.as }, stdout: "ignore", stderr: "ignore" }).unref();
+      Bun.spawn(["claude", "--output-format", "json", "--session-id", randomUUID(), "--allowedTools", "Bash(squad:*)", "-p", prompt],
+        { cwd: r.repo, env: { ...process.env, SQUAD_SERVER_URL: baseUrl, SQUAD_AGENT_ID: r.as }, stdout: "ignore", stderr: "ignore" }).unref();
     };
-    const res = await main(argv, { ...process.env, A2A_SERVER_URL: baseUrl }, (req) => fetch(req), launcher);
+    const res = await main(argv, { ...process.env, SQUAD_SERVER_URL: baseUrl }, (req) => fetch(req), launcher);
     process.stdout.write(res.out + "\n");
     process.exit(res.code);
   }

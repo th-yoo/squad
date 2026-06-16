@@ -38,12 +38,12 @@ export async function boot(cfg: Config) {
     server = Bun.serve({ hostname: cfg.bind, port: cfg.port, fetch: app, idleTimeout: 0 });
   } catch {
     // single-flight loser: another daemon already bound the port. Exit cleanly; the winner serves.
-    console.error(`a2a daemon: ${serverUrl} already in use — another daemon is running. exiting.`);
+    console.error(`squad daemon: ${serverUrl} already in use — another daemon is running. exiting.`);
     db.close();
     process.exit(0);
   }
   writeRunFiles(home, cfg.port, process.pid);
-  console.log(`a2a-server on ${serverUrl} (home ${home.dir})`);
+  console.log(`squad-server on ${serverUrl} (home ${home.dir})`);
 
   if (cfg.retentionDays > 0) setInterval(() => pruneOld(db, cfg, Date.now()), 3600_000);
 
