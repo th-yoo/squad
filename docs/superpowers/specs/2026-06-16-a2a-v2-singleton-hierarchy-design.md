@@ -180,7 +180,7 @@ is a filesystem directory. All commands auto-start the daemon if needed. Identit
 | `src/server-lifecycle.ts` (new) | pidfile/portfile under `~/.a2a/`, discovery + single-flight auto-start |
 | `cli/a2a.ts` | new commands (§9), auto-start-on-any-command, `--group` path UX, `bin` shebang |
 | `package.json` | `bin: a2a` |
-| `skill/a2a-chat/SKILL.md` | rewrite for self-register + group paths + army refine-and-forward protocol |
+| `skill/a2a-chat/SKILL.md` | rewrite for self-register + group names + army refine-and-forward protocol |
 | tests | hierarchy, path resolution, open-auth, lifecycle discovery/single-flight, scoped-spawn argv, refine-forward e2e |
 
 The message/seq/cursor/watermark/orchestrator core is **unchanged** — v2 reuses it.
