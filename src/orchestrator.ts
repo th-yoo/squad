@@ -8,6 +8,7 @@ import type { SpawnWorker, SpawnInput } from "./spawnWorker.ts";
 export interface OrchestratorCfg {
   maxConcurrentSlaves: number; spawnRetries: number; spawnTimeoutMs: number;
   pokeFallbackMs: number; claudeBin: string; serverUrl: string;
+  permissionMode?: string;
 }
 export interface OrchestratorClock {
   now(): number;
@@ -23,10 +24,11 @@ const realClock: OrchestratorClock = {
 class SkipSpawn extends Error {}
 
 export function defaultWakePrompt(agentId: string): string {
-  return `You are agent ${agentId}. New activity arrived in your A2A channels. ` +
-    `Run \`a2a inbox\` to see what is unread, then for each channel with unread run ` +
-    `\`a2a read --channel <id>\` (reads and advances your cursor), do the work, and ` +
-    `\`a2a send --channel <id> --text "..."\` to reply.`;
+  return `You are A2A agent ${agentId}. New activity arrived in your groups. ` +
+    `Run \`a2a inbox\` to see unread (it lists each group by name). For each group with unread, run ` +
+    `\`a2a read --group <name>\` (reads AND advances your cursor), do the work, then ` +
+    `\`a2a send --group <name> --text "..."\` to reply/report. If you command a sub-group, refine ` +
+    `the order and \`a2a send --group <your-subgroup> --text "..."\` to forward it down.`;
 }
 
 export class Orchestrator {
@@ -156,6 +158,7 @@ export class Orchestrator {
         A2A_SERVER_URL: this.cfg.serverUrl, A2A_AGENT_ID: agentId, A2A_TOKEN: token,
       },
       timeoutMs: this.cfg.spawnTimeoutMs, claudeBin: this.cfg.claudeBin,
+      permissionMode: this.cfg.permissionMode,
       onStart: (pid) => this.db.run("UPDATE spawn_runs SET pid=? WHERE id=?", [pid, runId]),
     };
 
