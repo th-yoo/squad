@@ -1,0 +1,26 @@
+# deps / build
+node_modules/
+dist/
+*.tsbuildinfo
+
+# bun (keep bun.lockb committed; ignore logs)
+*.log
+
+# runtime sqlite (a2a.db and WAL/SHM sidecars)
+*.db
+*.db-wal
+*.db-shm
+
+# env / secrets (A2A_ADMIN_TOKEN etc.)
+.env
+.env.local
+.env.*.local
+
+# vim
+*~
+*.swp
+*.swo
+.*.sw[a-p]
+
+# OS
+.DS_Store
