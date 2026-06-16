@@ -1,9 +1,10 @@
 # A2A v2 — Singleton Server, Named Groups & Recursive 1-vs-N
 
 **Date:** 2026-06-16
-**Status:** Draft v2 (for review) — revised: NO tree/path machinery; hierarchy is the
-existing 1-vs-N relationship applied **recursively** (a slave can have its own slaves),
-which the v1 engine already supports via multi-group membership + cross-group wake.
+**Status:** Approved (review complete, §12 decisions closed) — ready for implementation
+planning. NO tree/path machinery; hierarchy is the existing 1-vs-N relationship applied
+**recursively** (a slave can have its own slaves), which the v1 engine already supports via
+multi-group membership + cross-group wake.
 **Builds on:** `2026-06-16-a2a-chat-server-design.md` (v1 "engine" — channels, messages,
 monotonic seq, read-cursor/delivery-watermark, membership, orchestrator spawn). v1 is
 implemented and tested on `main` (57 tests). v2 is a **UX + lifecycle + auth + hierarchy
@@ -185,12 +186,12 @@ is a filesystem directory. All commands auto-start the daemon if needed. Identit
 
 The message/seq/cursor/watermark/orchestrator core is **unchanged** — v2 reuses it.
 
-## 12. Open questions for review
+## 12. Decisions (closed in review)
 
-1. **Group lifecycle:** when a master exits, do its groups persist in the singleton (so slaves
-   can keep going / be re-attached), or get torn down? (Default proposed: persist.)
-2. **Tokens:** remove entirely for v2 (localhost-only trust), or keep optional behind a flag for
-   a future networked case? (Default proposed: remove.)
-3. **Auto-spawn vs master-launch as the default:** with both retained, which is the primary path
-   you expect to use day-to-day — the master explicitly `a2a spawn`-ing slaves, or the server
-   auto-resuming them on unread? (Affects which gets the polished UX first.)
+1. **Group lifecycle:** **persist** — groups + history survive in the singleton; slaves can keep
+   going or be re-attached. Master exit does not tear down its groups.
+2. **Tokens:** **removed** — localhost-only trust, bind `127.0.0.1`, identities self-asserted via
+   `A2A_AGENT_ID`. (Spawn-field validation kept.)
+3. **Launch:** **both, phased** — explicit `a2a spawn` (and Task-subagent `a2a brief`) to *enlist*
+   agents into the org; server **auto-spawn** to *operate* it (orders cascade down hands-free via
+   cross-group wake + the scoped `Bash(a2a:*)` permission). Polish both.
