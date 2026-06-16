@@ -3,48 +3,51 @@ import { freshDb, FakeSpawnWorker, TestClock } from "./helpers.ts";
 import { Orchestrator } from "../src/orchestrator.ts";
 import { Sse } from "../src/sse.ts";
 import { buildApp } from "../src/http.ts";
-import { main } from "../cli/a2a.ts";
+import { main, type SpawnReq } from "../cli/a2a.ts";
 
-const ADMIN = "ADMIN";
 function harness() {
   const db = freshDb();
-  const cfg = {
-    adminToken: ADMIN, turnBudget: 20, inboxPeek: 20, workdirRoot: "/work",
-    allowedTools: ["Read"], envDenylist: ["PATH"], maxConcurrentSlaves: 4,
-    spawnRetries: 2, spawnTimeoutMs: 1000, pokeFallbackMs: 30000, claudeBin: "claude", serverUrl: "http://x",
-  };
+  // workdirRoot "/" (the v2 default) so `a2a register` — which sends cwd=process.cwd()
+  // (the test runner's dir, NOT under /work) — passes validateAgentCard's cwd check.
+  const cfg = { turnBudget: 20, inboxPeek: 20, workdirRoot: "/", allowedTools: ["Read"], envDenylist: ["PATH"], maxConcurrentSlaves: 4, spawnRetries: 2, spawnTimeoutMs: 1000, pokeFallbackMs: 30000, claudeBin: "claude", serverUrl: "http://x", permissionMode: "" };
   const orch = new Orchestrator(db, cfg as any, new FakeSpawnWorker(), new TestClock());
   const app = buildApp({ db, cfg: cfg as any, orchestrator: orch, sse: new Sse(), now: () => 1 });
-  const fetchImpl = (req: Request) => app(req);
-  const run = (argv: string[], env: Record<string, string>) =>
-    main(argv, { A2A_SERVER_URL: "http://x", ...env }, fetchImpl);
-  return { run };
+  const spawns: SpawnReq[] = [];
+  const run = (argv: string[], as?: string) =>
+    main(argv, { A2A_SERVER_URL: "http://x", ...(as ? { A2A_AGENT_ID: as } : {}) }, (req) => app(req), (r) => { spawns.push(r); });
+  return { run, spawns };
 }
 
-test("admin registers an agent and prints its token", async () => {
+test("register --master creates a group + seats the master", async () => {
   const { run } = harness();
-  const r = await run(["register", "--card", JSON.stringify({ id: "w", name: "w", spawn: { mode: "resumable", cwd: "/work/w" }, autoSpawn: true })],
-    { A2A_TOKEN: ADMIN });
+  const r = await run(["register", "--as", "boss", "--group", "team", "--master"]);
   expect(r.code).toBe(0);
-  expect(JSON.parse(r.out).token).toBeTruthy();
+  const groups = JSON.parse((await run(["groups", "--as", "boss"])).out);
+  expect(groups).toEqual([{ name: "team", masterId: "boss", members: ["boss"] }]);
 });
 
-test("send then inbox then read advances the cursor", async () => {
+test("slave register joins the group; send → inbox → read advances cursor", async () => {
   const { run } = harness();
-  const reg = await run(["register", "--card", JSON.stringify({ id: "boss", name: "boss", spawn: { mode: "resumable", cwd: "/work/boss" }, autoSpawn: false })], { A2A_TOKEN: ADMIN });
-  const bossTok = JSON.parse(reg.out).token;
-  const reg2 = await run(["register", "--card", JSON.stringify({ id: "w", name: "w", spawn: { mode: "resumable", cwd: "/work/w" }, autoSpawn: false })], { A2A_TOKEN: ADMIN });
-  const wTok = JSON.parse(reg2.out).token;
-  const room = JSON.parse((await run(["channel", "create", "--name", "r", "--members", "boss,w"], { A2A_TOKEN: ADMIN })).out);
+  await run(["register", "--as", "boss", "--group", "team", "--master"]);
+  await run(["register", "--as", "w", "--group", "team"]);              // slave joins
+  await run(["send", "--group", "team", "--text", "hi", "--id", "m1"], "boss");
+  const ib = JSON.parse((await run(["inbox"], "w")).out);
+  expect(ib[0].group).toBe("team"); expect(ib[0].unread).toBe(1);
+  expect((await run(["read", "--group", "team"], "w")).code).toBe(0);
+  expect(JSON.parse((await run(["inbox"], "w")).out).length).toBe(0);   // caught up
+});
 
-  await run(["send", "--channel", room.id, "--text", "hello", "--id", "m1"], { A2A_TOKEN: bossTok, A2A_AGENT_ID: "boss" });
+test("spawn invokes the launcher with repo/group/as", async () => {
+  const { run, spawns } = harness();
+  await run(["register", "--as", "boss", "--group", "team", "--master"]);
+  const r = await run(["spawn", "--repo", "/repos/x", "--group", "team", "--as", "worker1"]);
+  expect(r.code).toBe(0);
+  expect(spawns).toEqual([{ repo: "/repos/x", group: "team", as: "worker1" }]);
+});
 
-  const ib = JSON.parse((await run(["inbox"], { A2A_TOKEN: wTok, A2A_AGENT_ID: "w" })).out);
-  expect(ib[0].channelId).toBe(room.id);
-  expect(ib[0].unread).toBe(1);
-
-  const rd = await run(["read", "--channel", room.id], { A2A_TOKEN: wTok, A2A_AGENT_ID: "w" });
-  expect(rd.code).toBe(0);
-  const ib2 = JSON.parse((await run(["inbox"], { A2A_TOKEN: wTok, A2A_AGENT_ID: "w" })).out);
-  expect(ib2.length).toBe(0); // cursor advanced; nothing unread
+test("brief prints a ready-to-embed subagent brief", async () => {
+  const { run } = harness();
+  const r = await run(["brief", "--group", "team", "--as", "scout"]);
+  expect(r.out).toContain("a2a register --as scout --group team");
+  expect(r.out).toContain("a2a read --group team");
 });
