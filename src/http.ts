@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import * as reg from "./registry.ts";
 import * as ch from "./channels.ts";
 import * as msg from "./messages.ts";
+import { CrossChannelIdError } from "./messages.ts";
 import { plan } from "./router.ts";
 import { resolveAuth, bearerFrom, type Auth } from "./auth.ts";
 import type { Orchestrator } from "./orchestrator.ts";
@@ -99,11 +100,17 @@ export function buildApp(deps: AppDeps): (req: Request) => Promise<Response> {
       const channelId = sendMatch[1]!;
       if (!ch.isMember(db, channelId, agentId)) return err(403, "not a member");
       const b = sendBodySchema.parse(await body());
-      const stored = msg.appendMessage(db, {
-        id: b.id, channelId, senderId: agentId, role: "agent", kind: b.kind,
-        content: b.content ?? { text: b.text }, inReplyTo: b.inReplyTo ?? null, ts: now(),
-      });
-      dispatch(db, cfg, orchestrator, sse, channelId, agentId);
+      let stored;
+      try {
+        stored = msg.appendMessage(db, {
+          id: b.id, channelId, senderId: agentId, role: "agent", kind: b.kind,
+          content: b.content ?? { text: b.text }, inReplyTo: b.inReplyTo ?? null, ts: now(),
+        });
+      } catch (e) {
+        if (e instanceof CrossChannelIdError) return err(409, "message id already used in another channel");
+        throw e;
+      }
+      dispatch(db, cfg, orchestrator, sse, channelId, agentId, now);
       return json(stored);
     }
     const listMatch = /^\/channels\/([^/]+)\/messages$/.exec(path);
@@ -144,11 +151,11 @@ function project(a: reg.AgentRow, isAdmin: boolean) {
 }
 
 /** spec §7 steps 2–5: budget gate, then plan, then poke/spawn. */
-function dispatch(db: Database, cfg: AppCfg, orch: Orchestrator, sse: Sse, channelId: string, senderId: string) {
+function dispatch(db: Database, cfg: AppCfg, orch: Orchestrator, sse: Sse, channelId: string, senderId: string, now: () => number) {
   if (!ch.chargeTurnBudget(db, channelId)) {
     msg.appendMessage(db, {
       id: randomUUID(), channelId, senderId: "system", role: "system",
-      kind: "event", content: { type: "budget_exhausted" }, ts: Date.now(),
+      kind: "event", content: { type: "budget_exhausted" }, ts: now(),
     });
     return;
   }

@@ -1,6 +1,7 @@
 import { test, expect } from "bun:test";
 import { openDb } from "../src/db.ts";
 import * as msg from "../src/messages.ts";
+import { CrossChannelIdError } from "../src/messages.ts";
 
 function room(db: any, id = "c") {
   db.run("INSERT INTO channels (id, kind, next_seq, turn_budget, created_at) VALUES (?, 'room', 1, 20, 0)", [id]);
@@ -23,6 +24,21 @@ test("appendMessage is idempotent on id (no new seq, returns existing)", () => {
   expect(again.seq).toBe(first.seq);
   expect(db.query("SELECT COUNT(*) n FROM messages").get()).toEqual({ n: 1 });
   expect(db.query("SELECT next_seq FROM channels WHERE id='c'").get()).toEqual({ next_seq: 2 });
+});
+
+test("appendMessage scopes idempotency per channel (cross-channel id is rejected)", () => {
+  const db = openDb(":memory:");
+  room(db, "c1");
+  room(db, "c2");
+  // id "dup" to c1 succeeds.
+  expect(msg.appendMessage(db, nm("dup", "a", "c1")).channelId).toBe("c1");
+  // same id "dup" to a DIFFERENT channel throws CrossChannelIdError.
+  expect(() => msg.appendMessage(db, nm("dup", "a", "c2"))).toThrow(CrossChannelIdError);
+  // re-sending id "dup" to the SAME channel is still idempotent (no throw, returns existing).
+  const again = msg.appendMessage(db, nm("dup", "a", "c1"));
+  expect(again.channelId).toBe("c1");
+  expect(again.id).toBe("dup");
+  expect(db.query("SELECT COUNT(*) n FROM messages").get()).toEqual({ n: 1 });
 });
 
 test("unreadFrom returns seq>since AND excludes the agent's own messages", () => {
