@@ -98,7 +98,8 @@ export function buildApp(deps: AppDeps): (req: Request) => Promise<Response> {
     if (method === "POST" && path === "/cursors") {
       const b = cursorSchema.parse(await body());
       const channelId = groups.resolveGroupId(db, b.group);
-      if (!channelId || !ch.isMember(db, channelId, me)) return err(403, "not a member");
+      if (!channelId) return err(404, "no such group");
+      if (!ch.isMember(db, channelId, me)) return err(403, "not a member");
       const cur = reg.getCursor(db, channelId, me);
       const max = ch.maxSeq(db, channelId);
       if (b.lastSeq < cur || b.lastSeq > max) return err(400, "invalid cursor advance");

@@ -87,3 +87,21 @@ test("GET /health is open (no identity)", async () => {
   const { app } = makeApp();
   expect((await app(R("GET", "/health", null))).status).toBe(200);
 });
+
+test("POST /cursors with nonexistent group returns 404, not 403", async () => {
+  const { app } = makeApp();
+  await register(app, "alice");
+  const res = await app(R("POST", "/cursors", "alice", { group: "ghost", lastSeq: 0 }));
+  expect(res.status).toBe(404);
+  const body = await res.json() as any;
+  expect(body.error).toBe("no such group");
+});
+
+test("POST /cursors for existing group where caller is not a member returns 403", async () => {
+  const { app } = makeApp();
+  await register(app, "boss", false);
+  await register(app, "outsider");
+  await app(R("POST", "/groups", "boss", { name: "team", master: true }));
+  const res = await app(R("POST", "/cursors", "outsider", { group: "team", lastSeq: 0 }));
+  expect(res.status).toBe(403);
+});

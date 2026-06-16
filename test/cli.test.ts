@@ -51,3 +51,20 @@ test("brief prints a ready-to-embed subagent brief", async () => {
   expect(r.out).toContain("a2a register --as scout --group team");
   expect(r.out).toContain("a2a read --group team");
 });
+
+test("read --group nonexistent returns code 1 (not silent [])", async () => {
+  const { run } = harness();
+  await run(["register", "--as", "alice", "--group", "myteam", "--master"]);
+  const r = await run(["read", "--group", "nonexistent"], "alice");
+  expect(r.code).toBe(1);
+});
+
+test("read --group with member but no unread returns code 0 and empty array", async () => {
+  const { run } = harness();
+  await run(["register", "--as", "boss", "--group", "team", "--master"]);
+  await run(["register", "--as", "w", "--group", "team"]);
+  // no messages sent — w is a member but inbox is empty
+  const r = await run(["read", "--group", "team"], "w");
+  expect(r.code).toBe(0);
+  expect(r.out).toBe("[]");
+});

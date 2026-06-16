@@ -59,7 +59,11 @@ export async function main(
   if (cmd === "read") {
     const inbox = await (await call("GET", "/inbox")).json() as any[];
     const e = inbox.find((x) => x.group === flags.group);
-    if (!e) return { code: 0, out: "[]" };
+    if (!e) {
+      const probe = await call("GET", `/groups/${flags.group}/messages?since=0`);
+      if (!probe.ok) return { code: 1, out: (await probe.text()).trim() };
+      return { code: 0, out: "[]" };
+    }
     const all = await (await call("GET", `/groups/${flags.group}/messages?since=${e.cursor}`)).text();
     await call("POST", "/cursors", { group: flags.group, lastSeq: e.latestSeq });
     return { code: 0, out: all.trim() };
