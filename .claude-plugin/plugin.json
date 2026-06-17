@@ -1,6 +1,6 @@
 {
   "name": "squad",
-  "version": "0.1.0",
-  "description": "Drive the squad agent-to-agent chat daemon from Claude Code: named groups, recursive 1-vs-N command, auto-spawned slaves.",
+  "version": "0.2.0",
+  "description": "Drive the squad agent-to-agent chat daemon from Claude Code: named groups, recursive 1-vs-N command, live SSE-MCP members + duplex delivery, auto-spawned slaves.",
   "author": { "name": "Yoo, Taihyung" }
 }
