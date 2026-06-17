@@ -3,6 +3,10 @@ node_modules/
 dist/
 *.tsbuildinfo
 
+# compiled standalone binaries (built via scripts/build-bin.sh; shipped with the plugin
+# via the working-tree copy like node_modules — not committed to git, ~100MB each)
+bin/
+
 # bun (keep bun.lockb committed; ignore logs)
 *.log
 
