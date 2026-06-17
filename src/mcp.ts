@@ -16,6 +16,10 @@ import * as ch from "./channels.ts";
 import * as msg from "./messages.ts";
 import * as reg from "./registry.ts";
 import * as groups from "./groups.ts";
+import { normalizeId } from "./types.ts";
+import { Server } from "@modelcontextprotocol/sdk/server/index.js";
+import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
+import { ListToolsRequestSchema, CallToolRequestSchema } from "@modelcontextprotocol/sdk/types.js";
 
 export interface ToolDeps { db: Database; cfg: AppCfg; sse: Sse; orch: Orchestrator; now: () => number; }
 
@@ -82,5 +86,68 @@ export function makeTools(d: ToolDeps) {
 
     /** Explicit, user-confirmed Pattern-2 escalation. Never called automatically. */
     spawn_headless: ({ agentId }: { agentId: string }) => { orch.enqueue(agentId); return { spawning: agentId }; },
+  };
+}
+
+const TOOL_SCHEMAS = [
+  { name: "next_message", description: "Block until a message arrives in one of your groups; returns and consumes it. Loop on this.", inputSchema: { type: "object", properties: {} } },
+  { name: "send", description: "Send a message into a group.", inputSchema: { type: "object", properties: { group: { type: "string" }, text: { type: "string" } }, required: ["group", "text"] } },
+  { name: "inbox", description: "Non-blocking peek of unread per group.", inputSchema: { type: "object", properties: {} } },
+  { name: "join", description: "Join a group as a live member.", inputSchema: { type: "object", properties: { group: { type: "string" }, cwd: { type: "string" } }, required: ["group"] } },
+  { name: "groups", description: "List groups and members.", inputSchema: { type: "object", properties: {} } },
+  { name: "spawn_headless", description: "Escalation: spawn a headless worker for an offline agent (user-confirmed).", inputSchema: { type: "object", properties: { agent: { type: "string" } }, required: ["agent"] } },
+] as const;
+
+type Tools = ReturnType<typeof makeTools>;
+
+/** One SDK Server per session, with the connection's agent id bound into every tool call. */
+function buildMcpServer(tools: Tools, agentId: string): Server {
+  const server = new Server({ name: "squad", version: "2.0.0" }, { capabilities: { tools: {} } });
+  server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: TOOL_SCHEMAS as unknown as object[] }));
+  server.setRequestHandler(CallToolRequestSchema, async (req) => {
+    const name = req.params?.name as string;
+    const a = (req.params?.arguments ?? {}) as Record<string, string>;
+    try {
+      let result: unknown;
+      switch (name) {
+        case "next_message": result = await tools.next_message({ agentId }); break;
+        case "send": result = tools.send({ agentId, group: a.group!, text: a.text! }); break;
+        case "inbox": result = tools.inbox({ agentId }); break;
+        case "join": result = tools.join({ agentId, group: a.group!, cwd: a.cwd ?? process.cwd() }); break;
+        case "groups": result = tools.groups(); break;
+        case "spawn_headless": result = tools.spawn_headless({ agentId: normalizeId(a.agent!) }); break;
+        default: return { content: [{ type: "text", text: `unknown tool ${name}` }], isError: true };
+      }
+      return { content: [{ type: "text", text: JSON.stringify(result) }] };
+    } catch (e) {
+      return { content: [{ type: "text", text: String((e as Error).message) }], isError: true };
+    }
+  });
+  return server;
+}
+
+/**
+ * Returns a `/mcp` fetch handler for the daemon's Bun.serve. Per-session transports keyed by
+ * Mcp-Session-Id; identity is the X-Squad-Agent header captured at session create. On session
+ * close, the agent's parked next_message waiter is dropped (→ goes cold → no false warmth).
+ */
+export function mcpMount(deps: ToolDeps): (req: Request) => Promise<Response> {
+  const tools = makeTools(deps);
+  const sessions = new Map<string, { transport: WebStandardStreamableHTTPServerTransport; agentId: string }>();
+  return async function handleMcp(req: Request): Promise<Response> {
+    const sid = req.headers.get("mcp-session-id") ?? undefined;
+    const existing = sid ? sessions.get(sid) : undefined;
+    if (existing) return existing.transport.handleRequest(req);
+
+    const raw = req.headers.get("x-squad-agent")?.trim();
+    if (!raw) return new Response(JSON.stringify({ error: "missing X-Squad-Agent" }), { status: 401, headers: { "content-type": "application/json" } });
+    const agentId = normalizeId(raw);
+    const transport: WebStandardStreamableHTTPServerTransport = new WebStandardStreamableHTTPServerTransport({
+      sessionIdGenerator: () => randomUUID(),
+      onsessioninitialized: (id) => { sessions.set(id, { transport, agentId }); },
+      onsessionclosed: (id) => { sessions.delete(id); deps.sse.dropWaiter(agentId); },
+    });
+    await buildMcpServer(tools, agentId).connect(transport);
+    return transport.handleRequest(req);
   };
 }

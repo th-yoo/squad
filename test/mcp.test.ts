@@ -1,7 +1,7 @@
 import { test, expect } from "bun:test";
 import { openDb } from "../src/db.ts";
 import { Sse } from "../src/sse.ts";
-import { makeTools } from "../src/mcp.ts";
+import { makeTools, mcpMount } from "../src/mcp.ts";
 import * as reg from "../src/registry.ts";
 import * as groups from "../src/groups.ts";
 
@@ -48,4 +48,35 @@ test("second next_message while one is parked rejects with already-parked", asyn
   join("p1");
   tools.next_message({ agentId: "p1" });                          // parks
   await expect(tools.next_message({ agentId: "p1" })).rejects.toThrow("already-parked");
+});
+
+const INIT = JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "t", version: "0" } } });
+const HDRS = (extra: Record<string, string> = {}) => ({ "content-type": "application/json", "accept": "application/json, text/event-stream", ...extra });
+
+test("mcpMount rejects a session with no X-Squad-Agent identity (401)", async () => {
+  const { db, cfg, sse } = fx();
+  const handle = mcpMount({ db, cfg, sse, orch: { enqueue() {}, armFallback() {} } as any, now: () => 1 });
+  const res = await handle(new Request("http://x/mcp", { method: "POST", headers: HDRS(), body: INIT }));
+  expect(res.status).toBe(401);
+});
+
+test("mcpMount initialize with identity creates a session", async () => {
+  const { db, cfg, sse } = fx();
+  const handle = mcpMount({ db, cfg, sse, orch: { enqueue() {}, armFallback() {} } as any, now: () => 1 });
+  const res = await handle(new Request("http://x/mcp", { method: "POST", headers: HDRS({ "x-squad-agent": "boss" }), body: INIT }));
+  expect(res.ok).toBe(true);
+  expect(res.headers.get("mcp-session-id")).toBeTruthy();
+});
+
+test("duplex: order flows down to slave, reply flows up to master, neither sees its own", async () => {
+  const { tools, join } = fx();
+  join("p1");
+  const bossParked = tools.next_message({ agentId: "boss" });     // master parks
+  const p1Parked = tools.next_message({ agentId: "p1" });         // slave parks
+  tools.send({ agentId: "boss", group: "team", text: "do X" });   // order down
+  const p1Got = await p1Parked;
+  expect(p1Got.messages.map((m: any) => m.content.text)).toEqual(["do X"]);
+  tools.send({ agentId: "p1", group: "team", text: "done" });     // reply up
+  const bossGot = await bossParked;
+  expect(bossGot.messages.map((m: any) => m.content.text)).toEqual(["done"]); // NOT boss's own "do X"
 });
