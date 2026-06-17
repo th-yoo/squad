@@ -1,6 +1,6 @@
 import type { Database } from "bun:sqlite";
 import { createHash, randomUUID } from "node:crypto";
-import { validateAgentCard, type AgentCard, type ValidationCfg } from "./types.ts";
+import { validateAgentCard, normalizeId, type AgentCard, type ValidationCfg } from "./types.ts";
 
 export interface AgentRow {
   id: string; name: string; autoSpawn: boolean; spawnDisabled: boolean;
@@ -61,6 +61,33 @@ export function setSessionId(db: Database, id: string, sessionId: string): void 
 }
 export function setSpawnDisabled(db: Database, id: string, disabled: boolean): void {
   db.run("UPDATE agents SET spawn_disabled=? WHERE id=?", [disabled ? 1 : 0, id]);
+}
+
+/**
+ * Rename an agent id everywhere it's a key — agents, memberships, channels.master_id, cursors,
+ * delivered, spawn_runs — atomically (also patches card.id/name). Message history (sender_id) is
+ * left as-is. Throws if `oldId` is absent or `newId` already exists.
+ */
+export function renameAgent(db: Database, oldRaw: string, newRaw: string): void {
+  const oldId = normalizeId(oldRaw);
+  const newId = normalizeId(newRaw);
+  if (oldId === newId) return;
+  const row = db.query<{ card_json: string }, [string]>("SELECT card_json FROM agents WHERE id=?").get(oldId);
+  if (!row) throw new Error(`no such agent: ${oldId}`);
+  if (db.query<{ id: string }, [string]>("SELECT id FROM agents WHERE id=?").get(newId)) {
+    throw new Error(`agent id already exists: ${newId}`);
+  }
+  const card = JSON.parse(row.card_json);
+  card.id = newId;
+  if (card.name === oldId) card.name = newId;
+  db.transaction(() => {
+    db.run("UPDATE agents SET id=?, card_json=? WHERE id=?", [newId, JSON.stringify(card), oldId]);
+    db.run("UPDATE memberships SET agent_id=? WHERE agent_id=?", [newId, oldId]);
+    db.run("UPDATE channels SET master_id=? WHERE master_id=?", [newId, oldId]);
+    db.run("UPDATE cursors SET agent_id=? WHERE agent_id=?", [newId, oldId]);
+    db.run("UPDATE delivered SET agent_id=? WHERE agent_id=?", [newId, oldId]);
+    db.run("UPDATE spawn_runs SET agent_id=? WHERE agent_id=?", [newId, oldId]);
+  })();
 }
 
 function getSeq(db: Database, table: "cursors" | "delivered", c: string, a: string): number {
