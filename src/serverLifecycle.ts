@@ -4,13 +4,13 @@ import { homedir } from "node:os";
 export interface Home { dir: string; dbPath: string; portFile: string; pidFile: string; port: number; }
 
 export function homeFrom(env: Record<string, string | undefined> = process.env): Home {
-  const dir = env.A2A_HOME ?? `${env.HOME ?? homedir()}/.a2a`;
+  const dir = env.SQUAD_HOME ?? `${env.HOME ?? homedir()}/.squad`;
   return {
     dir,
-    dbPath: env.A2A_DB_PATH ?? `${dir}/a2a.db`,
+    dbPath: env.SQUAD_DB_PATH ?? `${dir}/squad.db`,
     portFile: `${dir}/server.port`,
     pidFile: `${dir}/server.pid`,
-    port: env.A2A_PORT ? Number(env.A2A_PORT) : 4319,
+    port: env.SQUAD_PORT ? Number(env.SQUAD_PORT) : 4319,
   };
 }
 
@@ -47,5 +47,5 @@ export async function ensureServer(home: Home, deps: EnsureDeps): Promise<string
     await deps.sleep(50);
     if (await deps.probe(port)) return url;
   }
-  throw new Error(`a2a daemon did not become healthy within ${deps.waitMs}ms`);
+  throw new Error(`squad daemon did not become healthy within ${deps.waitMs}ms`);
 }

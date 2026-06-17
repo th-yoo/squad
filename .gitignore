@@ -6,12 +6,12 @@ dist/
 # bun (keep bun.lockb committed; ignore logs)
 *.log
 
-# runtime sqlite (a2a.db and WAL/SHM sidecars)
+# runtime sqlite (squad.db and WAL/SHM sidecars)
 *.db
 *.db-wal
 *.db-shm
 
-# env / secrets (A2A_ADMIN_TOKEN etc.)
+# env / secrets (SQUAD_ADMIN_TOKEN etc.)
 .env
 .env.local
 .env.*.local
@@ -24,3 +24,6 @@ dist/
 
 # OS
 .DS_Store
+
+# stray atomic-write temp (predates squad work; keep on disk, never track)
+src/db.ts.tmp.*

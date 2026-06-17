@@ -17,9 +17,9 @@ export function buildArgv(i: SpawnInput): string[] {
   if (i.sessionId) argv.push("--resume", i.sessionId);
   else argv.push("--session-id", i.uuid);
   if (i.model) argv.push("--model", i.model);
-  // Always grant the scoped ability to call the `a2a` CLI (and nothing else by default),
+  // Always grant the scoped ability to call the `squad` CLI (and nothing else by default),
   // so a headless slave can talk to the server without a blanket permission bypass (spec §8).
-  const tools = ["Bash(a2a:*)", ...(i.allowedTools ?? [])];
+  const tools = ["Bash(squad:*)", ...(i.allowedTools ?? [])];
   argv.push("--allowedTools", tools.join(","));
   if (i.permissionMode) argv.push("--permission-mode", i.permissionMode);
   if (i.systemPromptAppend) argv.push("--append-system-prompt", i.systemPromptAppend);
