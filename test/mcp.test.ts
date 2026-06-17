@@ -1,7 +1,7 @@
 import { test, expect } from "bun:test";
 import { openDb } from "../src/db.ts";
 import { Sse } from "../src/sse.ts";
-import { makeTools, mcpMount } from "../src/mcp.ts";
+import { makeTools, mcpMount, BunSseTransport } from "../src/mcp.ts";
 import * as reg from "../src/registry.ts";
 import * as groups from "../src/groups.ts";
 
@@ -17,6 +17,18 @@ function fx() {
   const join = (id: string) => { reg.registerAgent(db, cfg, card(id, false)); groups.joinGroup(db, "team", id); };
   return { db, cfg, sse, tools, join };
 }
+
+test("BunSseTransport emits periodic keep-alive comments so the stream never idles out", async () => {
+  const t = new BunSseTransport("/mcp/messages", 5); // 5ms keep-alive for the test
+  const reader = t.readable.getReader();
+  const dec = new TextDecoder();
+  const first = dec.decode((await reader.read()).value);      // handshake frame
+  expect(first).toContain("event: endpoint");
+  let buf = "";
+  for (let i = 0; i < 3; i++) buf += dec.decode((await reader.read()).value);
+  expect(buf).toContain(": keep-alive");                       // SSE comment keeps it warm
+  await reader.cancel();
+});
 
 test("next_message returns immediately when there is already unread", async () => {
   const { tools, join } = fx();

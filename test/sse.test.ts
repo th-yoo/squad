@@ -54,3 +54,22 @@ test("warmAgents unions sink-subscribers and parked waiters", () => {
   sse.parkWaiter("b", () => {});
   expect(sse.warmAgents()).toEqual(new Set(["a", "b"]));
 });
+
+test("dropWaiter is connection-scoped: a stale owner cannot drop a newer connection's waiter", () => {
+  const sse = new Sse();
+  expect(sse.parkWaiter("sl1", () => {}, "connA")).toBe(true);      // connection A parks
+  expect(sse.resolveWaiter("sl1", { channelId: "g" })).toBe(true);  // A's call resolves & clears
+  let bGot: any = null;
+  expect(sse.parkWaiter("sl1", (p) => { bGot = p; }, "connB")).toBe(true); // reconnect B parks
+  sse.dropWaiter("sl1", "connA");                                   // LATE teardown of stale A
+  expect(sse.isWarm("sl1")).toBe(true);                             // must NOT drop B's live waiter
+  expect(sse.resolveWaiter("sl1", { channelId: "g" })).toBe(true);
+  expect(bGot).toEqual({ channelId: "g" });
+});
+
+test("dropWaiter from the owning connection clears the waiter", () => {
+  const sse = new Sse();
+  sse.parkWaiter("sl1", () => {}, "connA");
+  sse.dropWaiter("sl1", "connA");
+  expect(sse.isWarm("sl1")).toBe(false);
+});

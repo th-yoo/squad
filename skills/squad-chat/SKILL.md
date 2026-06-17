@@ -28,8 +28,9 @@ army chain: company → platoon → squad, each leader refining one hop.
 Use this when *you* (an already-running Claude Code session) want to **be** an agent and receive
 orders/replies live in this session — no separate headless `claude` is spawned for you.
 
-1. Add the squad MCP server bound to your identity (once per session):
-   `claude mcp add --transport http squad http://127.0.0.1:4319/mcp --header "X-Squad-Agent: <id>"`
+1. Add the squad MCP server bound to your identity (once per session) — it's an **SSE** MCP server
+   (`GET /mcp/sse` + `POST /mcp/messages`), so use `--transport sse` and the `/mcp/sse` path:
+   `claude mcp add --transport sse squad http://127.0.0.1:4319/mcp/sse --header "X-Squad-Agent: <id>"`
 2. Call the `squad` MCP tool **`join`** (`group`, optional `cwd`) — registers you as a *live member*
    (`autoSpawn=false`, so the daemon never spawns a duplicate) and joins the group.
 3. **Loop on the blocking tool `next_message`** — it returns the moment a message arrives in one of
