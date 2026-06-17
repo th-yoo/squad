@@ -73,14 +73,18 @@ cd /home/yoo/tools/squad && bun add @modelcontextprotocol/sdk
 
 - [ ] **Step 3: Candidate B (fallback) — `node:http` + `SSEServerTransport` sidecar.** If A fails under Bun, mount via `node:http.createServer` on a sidecar port (4320) exactly as the validated experiment (`/mnt/d/tmp/mcp-sse-exp/server.mjs`), `--transport sse`. Confirm a Bun process can run `Bun.serve` (4319) and `node:http` (4320) simultaneously and a real `claude` connects.
 
-- [x] **Step 4: Decision + record. — DONE (validated 2026-06-17).**
-  **DECISION: Candidate A.** Mount = SDK `WebStandardStreamableHTTPServerTransport`, **per-session**
-  (one transport+server per `Mcp-Session-Id`, kept in a `Map`), routed at `/mcp` inside the daemon's
-  own `Bun.serve` fetch via `transport.handleRequest(req)` — **same port 4319, no node:http sidecar**.
-  Client: `claude mcp add --transport http squad http://127.0.0.1:4319/mcp --header "X-Squad-Agent:<id>"`.
-  Validated end-to-end: a real haiku `claude` returned `PING RESULT: pong` (is_error:false, ~4s).
-  **Gotcha proven:** a *single shared* transport only supports ONE session (2nd `initialize` → 400);
-  the per-session map is mandatory. Capture `X-Squad-Agent` at session create → `sessionId→agentId` map.
+- [x] **Step 4: Decision + record. — DONE (validated 2026-06-17), then CORRECTED.**
+  **FINAL DECISION: SSE (the spec'd transport).** Mount = a Bun-native legacy **HTTP+SSE** transport on
+  the daemon's own `Bun.serve` — `GET /mcp/sse` (per-session stream, identity from `X-Squad-Agent`) +
+  `POST /mcp/messages?sessionId=…`; the tools/call POST returns 202 and results flow over the SSE
+  stream. Same port (4319 prod / 4322 e2e), no node:http sidecar. Client:
+  `claude mcp add --transport sse squad http://…/mcp/sse --header "X-Squad-Agent:<id>"`.
+  **Why not streamable HTTP (initially picked):** `WebStandardStreamableHTTPServerTransport` passed the
+  `ping` test but **failed the real blocking e2e** — it returns a delayed tool result on the tools/call
+  POST response stream, which claude's client doesn't read for a blocked tool → `next_message` timed out
+  client-side though the server delivered (curl confirmed delivery). SSE fixes it.
+  **Validated end-to-end (real haiku claude):** duplex order→reply (p1 replies `42`), **and keep-alive**
+  (p1 parked ~125s idle, order still delivered live). See Phase 5.
 
 > The remaining phases use the SDK `Server` + `setRequestHandler`, which is identical regardless of which transport Phase 0 picks; only `mcpMount()`'s glue differs.
 
@@ -397,7 +401,13 @@ export function makeTools(d: ToolDeps) {
 
 ## Phase 5 — end-to-end + keep-alive validation
 
-### Task 7: Real-claude duplex e2e + long-park keep-alive
+### Task 7: Real-claude duplex e2e + long-park keep-alive — DONE (2026-06-17)
+
+> **Validated** over the SSE transport on an isolated daemon (port 4322): a real haiku `claude`
+> joined as a live member (`--live`/`join`), parked in `next_message`, received cmdr's order live,
+> and replied `42` up the duplex channel. **Keep-alive:** p1 parked **~125s idle** before the order —
+> still delivered live (SSE stream survived). `is_error:false` both runs.
+
 
 **Files:** `test/mcp-e2e.test.ts` (gated, haiku) or a scripted check.
 
