@@ -73,7 +73,14 @@ cd /home/yoo/tools/squad && bun add @modelcontextprotocol/sdk
 
 - [ ] **Step 3: Candidate B (fallback) — `node:http` + `SSEServerTransport` sidecar.** If A fails under Bun, mount via `node:http.createServer` on a sidecar port (4320) exactly as the validated experiment (`/mnt/d/tmp/mcp-sse-exp/server.mjs`), `--transport sse`. Confirm a Bun process can run `Bun.serve` (4319) and `node:http` (4320) simultaneously and a real `claude` connects.
 
-- [ ] **Step 4: Decision + record.** Pick the approach that works; note the chosen mount (route + transport + port) at the top of `src/mcp.ts` as a comment. **Gate:** do not proceed until a real `claude` returns `pong` through the chosen mount. Delete `scratch/`.
+- [x] **Step 4: Decision + record. — DONE (validated 2026-06-17).**
+  **DECISION: Candidate A.** Mount = SDK `WebStandardStreamableHTTPServerTransport`, **per-session**
+  (one transport+server per `Mcp-Session-Id`, kept in a `Map`), routed at `/mcp` inside the daemon's
+  own `Bun.serve` fetch via `transport.handleRequest(req)` — **same port 4319, no node:http sidecar**.
+  Client: `claude mcp add --transport http squad http://127.0.0.1:4319/mcp --header "X-Squad-Agent:<id>"`.
+  Validated end-to-end: a real haiku `claude` returned `PING RESULT: pong` (is_error:false, ~4s).
+  **Gotcha proven:** a *single shared* transport only supports ONE session (2nd `initialize` → 400);
+  the per-session map is mandatory. Capture `X-Squad-Agent` at session create → `sessionId→agentId` map.
 
 > The remaining phases use the SDK `Server` + `setRequestHandler`, which is identical regardless of which transport Phase 0 picks; only `mcpMount()`'s glue differs.
 
