@@ -44,10 +44,10 @@ export function makeTools(d: ToolDeps) {
 
   return {
     /** Blocks until a message arrives in any of the agent's groups, then returns + consumes it. */
-    next_message: ({ agentId }: { agentId: string }) => new Promise<{ messages: unknown[] }>((resolve, reject) => {
+    next_message: ({ agentId, owner }: { agentId: string; owner?: string }) => new Promise<{ messages: unknown[] }>((resolve, reject) => {
       const pending = drainAll(agentId);
       if (pending.length) return resolve({ messages: pending });
-      const ok = sse.parkWaiter(agentId, ({ channelId }) => resolve({ messages: drain(agentId, channelId) }));
+      const ok = sse.parkWaiter(agentId, ({ channelId }) => resolve({ messages: drain(agentId, channelId) }), owner);
       if (!ok) reject(new Error("already-parked"));
     }),
 
@@ -103,7 +103,7 @@ const TOOL_SCHEMAS = [
 type Tools = ReturnType<typeof makeTools>;
 
 /** One SDK Server per session, with the connection's agent id bound into every tool call. */
-function buildMcpServer(tools: Tools, agentId: string): Server {
+function buildMcpServer(tools: Tools, agentId: string, sessionId?: string): Server {
   const server = new Server({ name: "squad", version: "2.0.0" }, { capabilities: { tools: {} } });
   server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: TOOL_SCHEMAS as unknown as object[] }));
   server.setRequestHandler(CallToolRequestSchema, async (req) => {
@@ -112,7 +112,7 @@ function buildMcpServer(tools: Tools, agentId: string): Server {
     try {
       let result: unknown;
       switch (name) {
-        case "next_message": result = await tools.next_message({ agentId }); break;
+        case "next_message": result = await tools.next_message({ agentId, owner: sessionId }); break;
         case "send": result = tools.send({ agentId, group: a.group!, text: a.text! }); break;
         case "inbox": result = tools.inbox({ agentId }); break;
         case "join": result = tools.join({ agentId, group: a.group!, cwd: a.cwd ?? process.cwd() }); break;
@@ -129,7 +129,7 @@ function buildMcpServer(tools: Tools, agentId: string): Server {
 }
 
 /** Minimal MCP HTTP+SSE server transport over Bun web streams (the SSE MCP the spec asks for). */
-class BunSseTransport implements Transport {
+export class BunSseTransport implements Transport {
   sessionId = randomUUID();
   onmessage?: (m: JSONRPCMessage) => void;
   onclose?: () => void;
@@ -138,21 +138,32 @@ class BunSseTransport implements Transport {
   readable: ReadableStream<Uint8Array>;
   private controller: ReadableStreamDefaultController<Uint8Array> | null = null;
   private enc = new TextEncoder();
-  constructor(endpointPath: string) {
+  private keepAlive: ReturnType<typeof setInterval> | null = null;
+  constructor(endpointPath: string, keepAliveMs = 20000) {
     this.readable = new ReadableStream<Uint8Array>({
       start: (c) => {
         this.controller = c;
         // legacy SSE handshake: tell the client where to POST
         c.enqueue(this.enc.encode(`event: endpoint\ndata: ${endpointPath}?sessionId=${this.sessionId}\n\n`));
+        // Periodic SSE comment so an idle stream is never dropped by a client/proxy read timeout.
+        // A parked `next_message` sends no data for minutes; a silent drop orphans its waiter and the
+        // member goes "offline" while still visually parked — see the long-park hang this fixes.
+        if (keepAliveMs > 0) {
+          this.keepAlive = setInterval(() => {
+            try { c.enqueue(this.enc.encode(`: keep-alive\n\n`)); } catch { this.stopKeepAlive(); }
+          }, keepAliveMs);
+          this.keepAlive.unref?.();
+        }
       },
-      cancel: () => { this.onclose?.(); this.onDisconnect?.(); },
+      cancel: () => { this.stopKeepAlive(); this.onclose?.(); this.onDisconnect?.(); },
     });
   }
+  private stopKeepAlive(): void { if (this.keepAlive) { clearInterval(this.keepAlive); this.keepAlive = null; } }
   async start(): Promise<void> {}
   async send(message: JSONRPCMessage): Promise<void> {
     this.controller?.enqueue(this.enc.encode(`event: message\ndata: ${JSON.stringify(message)}\n\n`));
   }
-  async close(): Promise<void> { try { this.controller?.close(); } catch { /* already closed */ } this.onclose?.(); }
+  async close(): Promise<void> { this.stopKeepAlive(); try { this.controller?.close(); } catch { /* already closed */ } this.onclose?.(); }
   /** Feed a client→server POST body into the protocol (responses go back over the SSE stream). */
   handlePost(body: string): void {
     try { this.onmessage?.(JSON.parse(body) as JSONRPCMessage); }
@@ -178,9 +189,9 @@ export function mcpMount(deps: ToolDeps): (req: Request) => Promise<Response> {
       if (!raw) return new Response(JSON.stringify({ error: "missing X-Squad-Agent" }), { status: 401, headers: { "content-type": "application/json" } });
       const agentId = normalizeId(raw);
       const transport = new BunSseTransport("/mcp/messages");
-      transport.onDisconnect = () => { sessions.delete(transport.sessionId); deps.sse.dropWaiter(agentId); };
+      transport.onDisconnect = () => { sessions.delete(transport.sessionId); deps.sse.dropWaiter(agentId, transport.sessionId); };
       sessions.set(transport.sessionId, { transport, agentId });
-      await buildMcpServer(tools, agentId).connect(transport); // sets onmessage/onclose, calls start()
+      await buildMcpServer(tools, agentId, transport.sessionId).connect(transport); // sets onmessage/onclose, calls start()
       return new Response(transport.readable, { headers: SSE_HEADERS });
     }
 
