@@ -1,7 +1,7 @@
 # Squad — SSE MCP live members + duplex delivery (design)
 
 - **Date:** 2026-06-17
-- **Status:** brainstorm approved; code-architect review round 1 incorporated (B1–B7, N1–N7)
+- **Status:** brainstorm approved; code-architect reviews r1 + r2 incorporated (B1–B7, N1–N7, r2 B5/Sse-interface + N-a–N-d)
 - **Builds on:** the squad engine (channels/messages/cursors/registry/router/orchestrator) and the
   rename in `2026-06-16-squad-rename-and-plugin-design.md`.
 
@@ -81,10 +81,10 @@ the same `Database`; no business logic is duplicated.
 | Tool | Maps to | Notes |
 |---|---|---|
 | `next_message` | (new) blocks on presence | Returns immediately if the agent has unread; else **parks** until a message arrives in any of its groups, then returns it. **Auto-consumes**: advances **both** `setCursor` *and* `setDelivered` to `maxSeq` for the delivered channel (`registry.ts:78,80`). **One active waiter per agent** — a second concurrent call returns `{error:"already-parked"}`. |
-| `send` | shared `dispatch()` (see B6 refactor) | Charges turn budget first (`ch.chargeTurnBudget`, `http.ts:123` — emits `budget_exhausted` if empty); then returns per-recipient delivery status: **warm** (its parked `next_message` was resolved) vs **offline**. |
+| `send` | shared `dispatch()` (see B6 refactor) | Charges turn budget first (`ch.chargeTurnBudget`, `http.ts:123`); the tool result reports one of: **budget_exhausted** (no recipients notified), or per-recipient **warm** (its parked `next_message` was resolved) vs **offline**. |
 | `inbox` | `inbox()` logic (`http.ts:134`) | Non-blocking peek of unread per group; uses the **cursor** watermark (not `delivered`). |
 | `read` | `POST /cursors` logic | Explicit cursor advance for non-blocking pulls. |
-| `join` | `registerAgent` + `joinGroup` | Registers a **live member** `autoSpawn=false`. Must supply `spawn.cwd` = the session's cwd (required by `validateAgentCard`, `types.ts:57`). Idempotent re-register (`registry.ts:17` `ON CONFLICT DO UPDATE`). |
+| `join` | `registerAgent` + `joinGroup` | Registers a **live member** `autoSpawn=false`. Must supply `spawn.cwd` = the session's cwd (required by `validateAgentCard`, `types.ts:57`). Idempotent re-register (`registry.ts:17` `ON CONFLICT DO UPDATE`). The two ops wrap in **one SQLite transaction** for atomicity (N-b). |
 | `groups` / `status` | `GET /groups` / `GET /health` | Inspection. |
 | `spawn_headless` | `orchestrator.enqueue` | **Explicit, user-confirmed** Pattern-2 escalation. Never called automatically. |
 
@@ -95,8 +95,10 @@ the same `Database`; no business logic is duplicated.
    and `setDelivered` to `maxSeq` for each delivered channel.
 3. If none → **park**: store the resolver keyed by agent id (`Sse.parkWaiter`); the agent is now warm.
    A second `next_message` while one is parked returns `{error:"already-parked"}`.
-4. When a message later arrives for the agent, the dispatch path calls `Sse.resolveWaiter(agentId)`
-   with the new unread (the MCP equivalent of `sse.poke`), then auto-consumes as in step 2.
+4. When a message later arrives, `dispatch()` calls `Sse.resolveWaiter(agentId, {channelId})` (the MCP
+   equivalent of `sse.poke`). The **parked resolver** then re-queries unread, advances **both**
+   cursors (step 2), and returns the messages to the MCP tool — `dispatch()` itself does no per-agent
+   message/cursor work.
 5. **Disconnect cleanup:** if the SSE stream closes while parked, the resolver is discarded and the
    agent is removed from the warm set (else it appears warm forever and `plan()` would keep poking a
    dead waiter). Mirrors `sseResponse`'s `cancel(){ off() }` (`http.ts:157`).
@@ -106,19 +108,47 @@ the same `Database`; no business logic is duplicated.
 
 ### Wiring onto the existing engine (reuse, don't reinvent)
 
-- **`Sse` (`src/sse.ts`) gains a waiter channel** alongside its existing sink subscriptions:
-  - `parkWaiter(agentId, resolver)` — register a parked `next_message`.
-  - `resolveWaiter(agentId, payload): boolean` — resolve & remove it (false if none parked).
-  - `dropWaiter(agentId)` — cleanup on disconnect.
-  - `warmAgents()` returns the **union** of sink-subscribers (legacy `/events`) and parked waiters, so
-    `router.plan()` sees MCP-connected agents as warm with **no signature change**.
+- **`Sse` (`src/sse.ts`) gains a waiter channel** alongside its existing sink subscriptions. Full
+  interface after the change:
+  ```ts
+  class Sse {
+    subscribe(agentId, sink): () => void                 // legacy /events (unchanged)
+    poke(agentId, payload: {channelId}): void            // legacy SSE event (unchanged)
+    parkWaiter(agentId, resolve: (p:{channelId:string}) => void): boolean  // false if already parked
+    resolveWaiter(agentId, payload: {channelId:string}): boolean           // false if none parked
+    dropWaiter(agentId): void                            // cleanup on disconnect
+    isWarm(agentId): boolean                             // sink OR waiter present
+    warmAgents(): Set<string>                            // union: sink-subscribers ∪ parked waiters
+  }
+  ```
+  `warmAgents()` returning the **union** lets `router.plan()` see MCP-connected agents as warm with
+  **no signature change**. `parkWaiter` returns false if a waiter already exists → `next_message`
+  returns `already-parked`.
+- **Payload is just `{channelId}` (chosen design):** `resolveWaiter` carries the **same minimal
+  payload as the legacy `poke`** — only the channel id. The message content is **recomputed by the
+  parked `next_message` resolver itself**, which then advances the cursors. This keeps `dispatch()`
+  free of any per-agent message/cursor work (clean separation; resolves second-round B5). The
+  resolver body:
+  ```
+  const cur = reg.getCursor(db, channelId, agentId);
+  const unread = msg.unreadFrom(db, channelId, agentId, cur);   // real messages
+  const max = ch.maxSeq(db, channelId);
+  reg.setCursor(db, channelId, agentId, max);
+  reg.setDelivered(db, channelId, agentId, max);                // both watermarks (B4)
+  resolveMcpTool(unread);
+  ```
 - **`router.ts plan()`: unchanged** (verified pure-functional, `router.ts:11`) — WARM→poke,
   COLD+autoSpawn→spawn. For a live member (`autoSpawn=false`) a cold recipient yields neither (the
   message waits), surfaced by the `send` result as "offline".
 - **`dispatch()` extracted/exported (B6):** today `function dispatch()` is module-private
-  (`http.ts:122`). Move it to `src/dispatch.ts` (exported) so the MCP `send` tool reuses the *same*
-  logic (budget → plan → deliver) instead of duplicating business logic. Its poke loop calls
-  `sse.resolveWaiter(a, unread)` when a waiter is parked, else the legacy `sse.poke(a,{channelId})`.
+  (`http.ts:122`). Move it to `src/dispatch.ts` (exported) — keeping its exact signature
+  `(db, cfg, orch, sse, channelId, senderId, now)` so the 71 tests still pass and the MCP `send`
+  tool reuses the *same* logic (budget → plan → deliver) instead of duplicating business logic. Its
+  poke loop becomes: `if (!sse.resolveWaiter(a, {channelId})) sse.poke(a, {channelId});` — i.e.
+  resolve a parked waiter if present, else fall through to the legacy SSE event. **No per-agent unread
+  query lives in `dispatch()`** (the resolver does it), so the function stays state-free. Verified no
+  circular imports: `dispatch.ts` would import `channels`/`messages`/`router`/`registry`/`orchestrator`/`sse`,
+  none of which import `http.ts`.
 - **`armFallback` (accurate, per B1/B2):** the existing guard
   `if (autoSpawnOf.get(a)) orch.armFallback(a)` (`http.ts:130`) already fires *only* for
   `autoSpawn=true`. Live members are `autoSpawn=false`, so **no change and no fallback** for them —
@@ -130,7 +160,8 @@ the same `Database`; no business logic is duplicated.
   cold `autoSpawn` remains for genuine Pattern-2 agents. `noteAgentActivity` is *not* part of the live
   path (it only cancels fallback timers, which live members never arm).
 - **MCP session→identity map (N7):** identity arrives as `X-Squad-Agent` on `GET /mcp/sse`
-  (`resolveAgent` reads lowercased `x-squad-agent`, `auth.ts:6`). The SSE transport assigns a
+  (`resolveAgent` does a case-insensitive `headers.get("x-squad-agent")` + `.trim()`, `auth.ts:6`;
+  the value is normalized to lowercase downstream by `normalizeId`). The SSE transport assigns a
   `sessionId`; later `POST /mcp/messages?sessionId=…` carry only that id. The adapter keeps a
   `sessionId → agentId` map, populated when the stream opens, cleared on close.
 
