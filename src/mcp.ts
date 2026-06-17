@@ -1,8 +1,9 @@
-// MCP server adapter for squad. Mount (Phase-0 decision, validated 2026-06-17):
-//   SDK WebStandardStreamableHTTPServerTransport, per-session (one transport+server per
-//   Mcp-Session-Id, in a Map), routed at /mcp inside the daemon's Bun.serve via
-//   transport.handleRequest(req). Same port 4319. Identity from the X-Squad-Agent header,
-//   captured at session create → sessionId→agentId map (Task 4).
+// MCP server adapter for squad — an SSE MCP server (legacy HTTP+SSE transport, per spec).
+//   GET  /mcp/sse        → opens the SSE event stream; first event carries the POST endpoint.
+//   POST /mcp/messages?sessionId=… → client→server JSON-RPC; responses come back over the SSE stream.
+// A blocking tool (next_message) does NOT hold the POST open — its result is sent over the SSE
+// stream when it resolves. Per-session: one BunSseTransport+Server per sessionId. Identity from the
+// X-Squad-Agent header on the GET; sessionId→agentId map for the POSTs.
 //
 // makeTools() are pure functions over the engine deps — every tool maps to an existing squad op
 // on the same Database; no business logic is duplicated (send reuses dispatch()).
@@ -18,7 +19,8 @@ import * as reg from "./registry.ts";
 import * as groups from "./groups.ts";
 import { normalizeId } from "./types.ts";
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
-import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
+import type { Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
+import type { JSONRPCMessage } from "@modelcontextprotocol/sdk/types.js";
 import { ListToolsRequestSchema, CallToolRequestSchema } from "@modelcontextprotocol/sdk/types.js";
 
 export interface ToolDeps { db: Database; cfg: AppCfg; sse: Sse; orch: Orchestrator; now: () => number; }
@@ -126,28 +128,69 @@ function buildMcpServer(tools: Tools, agentId: string): Server {
   return server;
 }
 
+/** Minimal MCP HTTP+SSE server transport over Bun web streams (the SSE MCP the spec asks for). */
+class BunSseTransport implements Transport {
+  sessionId = randomUUID();
+  onmessage?: (m: JSONRPCMessage) => void;
+  onclose?: () => void;
+  onerror?: (e: Error) => void;
+  onDisconnect?: () => void;           // session cleanup, set by mcpMount (onclose is taken by Server)
+  readable: ReadableStream<Uint8Array>;
+  private controller: ReadableStreamDefaultController<Uint8Array> | null = null;
+  private enc = new TextEncoder();
+  constructor(endpointPath: string) {
+    this.readable = new ReadableStream<Uint8Array>({
+      start: (c) => {
+        this.controller = c;
+        // legacy SSE handshake: tell the client where to POST
+        c.enqueue(this.enc.encode(`event: endpoint\ndata: ${endpointPath}?sessionId=${this.sessionId}\n\n`));
+      },
+      cancel: () => { this.onclose?.(); this.onDisconnect?.(); },
+    });
+  }
+  async start(): Promise<void> {}
+  async send(message: JSONRPCMessage): Promise<void> {
+    this.controller?.enqueue(this.enc.encode(`event: message\ndata: ${JSON.stringify(message)}\n\n`));
+  }
+  async close(): Promise<void> { try { this.controller?.close(); } catch { /* already closed */ } this.onclose?.(); }
+  /** Feed a client→server POST body into the protocol (responses go back over the SSE stream). */
+  handlePost(body: string): void {
+    try { this.onmessage?.(JSON.parse(body) as JSONRPCMessage); }
+    catch (e) { this.onerror?.(e as Error); }
+  }
+}
+
+const SSE_HEADERS = { "content-type": "text/event-stream", "cache-control": "no-cache", "connection": "keep-alive" };
+
 /**
- * Returns a `/mcp` fetch handler for the daemon's Bun.serve. Per-session transports keyed by
- * Mcp-Session-Id; identity is the X-Squad-Agent header captured at session create. On session
- * close, the agent's parked next_message waiter is dropped (→ goes cold → no false warmth).
+ * Returns the `/mcp/*` fetch handler for the daemon's Bun.serve — an SSE MCP server.
+ * `GET /mcp/sse` opens a per-session stream (identity = X-Squad-Agent); `POST /mcp/messages?sessionId=…`
+ * feeds JSON-RPC in, responses flow back over the stream. On disconnect the parked waiter is dropped.
  */
 export function mcpMount(deps: ToolDeps): (req: Request) => Promise<Response> {
   const tools = makeTools(deps);
-  const sessions = new Map<string, { transport: WebStandardStreamableHTTPServerTransport; agentId: string }>();
+  const sessions = new Map<string, { transport: BunSseTransport; agentId: string }>();
   return async function handleMcp(req: Request): Promise<Response> {
-    const sid = req.headers.get("mcp-session-id") ?? undefined;
-    const existing = sid ? sessions.get(sid) : undefined;
-    if (existing) return existing.transport.handleRequest(req);
+    const url = new URL(req.url);
 
-    const raw = req.headers.get("x-squad-agent")?.trim();
-    if (!raw) return new Response(JSON.stringify({ error: "missing X-Squad-Agent" }), { status: 401, headers: { "content-type": "application/json" } });
-    const agentId = normalizeId(raw);
-    const transport: WebStandardStreamableHTTPServerTransport = new WebStandardStreamableHTTPServerTransport({
-      sessionIdGenerator: () => randomUUID(),
-      onsessioninitialized: (id) => { sessions.set(id, { transport, agentId }); },
-      onsessionclosed: (id) => { sessions.delete(id); deps.sse.dropWaiter(agentId); },
-    });
-    await buildMcpServer(tools, agentId).connect(transport);
-    return transport.handleRequest(req);
+    if (req.method === "GET" && url.pathname === "/mcp/sse") {
+      const raw = req.headers.get("x-squad-agent")?.trim();
+      if (!raw) return new Response(JSON.stringify({ error: "missing X-Squad-Agent" }), { status: 401, headers: { "content-type": "application/json" } });
+      const agentId = normalizeId(raw);
+      const transport = new BunSseTransport("/mcp/messages");
+      transport.onDisconnect = () => { sessions.delete(transport.sessionId); deps.sse.dropWaiter(agentId); };
+      sessions.set(transport.sessionId, { transport, agentId });
+      await buildMcpServer(tools, agentId).connect(transport); // sets onmessage/onclose, calls start()
+      return new Response(transport.readable, { headers: SSE_HEADERS });
+    }
+
+    if (req.method === "POST" && url.pathname === "/mcp/messages") {
+      const sess = sessions.get(url.searchParams.get("sessionId") ?? "");
+      if (!sess) return new Response("no such session", { status: 404 });
+      sess.transport.handlePost(await req.text());
+      return new Response("accepted", { status: 202 });
+    }
+
+    return new Response("not found", { status: 404 });
   };
 }

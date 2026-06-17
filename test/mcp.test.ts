@@ -50,22 +50,24 @@ test("second next_message while one is parked rejects with already-parked", asyn
   await expect(tools.next_message({ agentId: "p1" })).rejects.toThrow("already-parked");
 });
 
-const INIT = JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "t", version: "0" } } });
-const HDRS = (extra: Record<string, string> = {}) => ({ "content-type": "application/json", "accept": "application/json, text/event-stream", ...extra });
-
-test("mcpMount rejects a session with no X-Squad-Agent identity (401)", async () => {
+test("mcpMount GET /mcp/sse rejects with no X-Squad-Agent identity (401)", async () => {
   const { db, cfg, sse } = fx();
   const handle = mcpMount({ db, cfg, sse, orch: { enqueue() {}, armFallback() {} } as any, now: () => 1 });
-  const res = await handle(new Request("http://x/mcp", { method: "POST", headers: HDRS(), body: INIT }));
+  const res = await handle(new Request("http://x/mcp/sse", { method: "GET" }));
   expect(res.status).toBe(401);
 });
 
-test("mcpMount initialize with identity creates a session", async () => {
+test("mcpMount GET /mcp/sse with identity opens an SSE stream + endpoint event", async () => {
   const { db, cfg, sse } = fx();
   const handle = mcpMount({ db, cfg, sse, orch: { enqueue() {}, armFallback() {} } as any, now: () => 1 });
-  const res = await handle(new Request("http://x/mcp", { method: "POST", headers: HDRS({ "x-squad-agent": "boss" }), body: INIT }));
+  const res = await handle(new Request("http://x/mcp/sse", { method: "GET", headers: { "x-squad-agent": "boss" } }));
   expect(res.ok).toBe(true);
-  expect(res.headers.get("mcp-session-id")).toBeTruthy();
+  expect(res.headers.get("content-type")).toContain("text/event-stream");
+  const reader = res.body!.getReader();
+  const first = new TextDecoder().decode((await reader.read()).value);
+  expect(first).toContain("event: endpoint");
+  expect(first).toContain("/mcp/messages?sessionId=");
+  await reader.cancel();
 });
 
 test("duplex: order flows down to slave, reply flows up to master, neither sees its own", async () => {
