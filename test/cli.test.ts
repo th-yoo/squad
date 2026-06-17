@@ -3,18 +3,18 @@ import { freshDb, FakeSpawnWorker, TestClock } from "./helpers.ts";
 import { Orchestrator } from "../src/orchestrator.ts";
 import { Sse } from "../src/sse.ts";
 import { buildApp } from "../src/http.ts";
-import { main, type SpawnReq } from "../cli/a2a.ts";
+import { main, type SpawnReq } from "../cli/squad.ts";
 
 function harness() {
   const db = freshDb();
-  // workdirRoot "/" (the v2 default) so `a2a register` — which sends cwd=process.cwd()
+  // workdirRoot "/" (the v2 default) so `squad register` — which sends cwd=process.cwd()
   // (the test runner's dir, NOT under /work) — passes validateAgentCard's cwd check.
   const cfg = { turnBudget: 20, inboxPeek: 20, workdirRoot: "/", allowedTools: ["Read"], envDenylist: ["PATH"], maxConcurrentSlaves: 4, spawnRetries: 2, spawnTimeoutMs: 1000, pokeFallbackMs: 30000, claudeBin: "claude", serverUrl: "http://x", permissionMode: "" };
   const orch = new Orchestrator(db, cfg as any, new FakeSpawnWorker(), new TestClock());
   const app = buildApp({ db, cfg: cfg as any, orchestrator: orch, sse: new Sse(), now: () => 1 });
   const spawns: SpawnReq[] = [];
   const run = (argv: string[], as?: string) =>
-    main(argv, { A2A_SERVER_URL: "http://x", ...(as ? { A2A_AGENT_ID: as } : {}) }, (req) => app(req), (r) => { spawns.push(r); });
+    main(argv, { SQUAD_SERVER_URL: "http://x", ...(as ? { SQUAD_AGENT_ID: as } : {}) }, (req) => app(req), (r) => { spawns.push(r); });
   return { run, spawns };
 }
 
@@ -48,8 +48,8 @@ test("spawn invokes the launcher with repo/group/as", async () => {
 test("brief prints a ready-to-embed subagent brief", async () => {
   const { run } = harness();
   const r = await run(["brief", "--group", "team", "--as", "scout"]);
-  expect(r.out).toContain("a2a register --as scout --group team");
-  expect(r.out).toContain("a2a read --group team");
+  expect(r.out).toContain("squad register --as scout --group team");
+  expect(r.out).toContain("squad read --group team");
 });
 
 test("read --group nonexistent returns code 1 (not silent [])", async () => {
