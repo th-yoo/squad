@@ -27,3 +27,30 @@ test("poke to an agent with no connections is a no-op", () => {
   const sse = new Sse();
   expect(() => sse.poke("nobody", { x: 1 })).not.toThrow();
 });
+
+test("parkWaiter makes an agent warm; resolveWaiter fires once and clears", () => {
+  const sse = new Sse();
+  let got: any = null;
+  expect(sse.parkWaiter("p1", (p) => { got = p; })).toBe(true);
+  expect(sse.isWarm("p1")).toBe(true);
+  expect(sse.warmAgents().has("p1")).toBe(true);
+  expect(sse.resolveWaiter("p1", { channelId: "group_team" })).toBe(true);
+  expect(got).toEqual({ channelId: "group_team" });
+  expect(sse.isWarm("p1")).toBe(false);                       // cleared after resolve
+  expect(sse.resolveWaiter("p1", { channelId: "x" })).toBe(false); // none left
+});
+
+test("second parkWaiter for same agent is rejected; dropWaiter clears", () => {
+  const sse = new Sse();
+  expect(sse.parkWaiter("p1", () => {})).toBe(true);
+  expect(sse.parkWaiter("p1", () => {})).toBe(false);         // already parked
+  sse.dropWaiter("p1");
+  expect(sse.isWarm("p1")).toBe(false);
+});
+
+test("warmAgents unions sink-subscribers and parked waiters", () => {
+  const sse = new Sse();
+  sse.subscribe("a", { write: () => {} });
+  sse.parkWaiter("b", () => {});
+  expect(sse.warmAgents()).toEqual(new Set(["a", "b"]));
+});

@@ -9,7 +9,7 @@ export interface CliResult { code: number; out: string }
 
 function parseFlags(argv: string[]): { positional: string[]; flags: Record<string, string>; bools: Set<string> } {
   const positional: string[] = []; const flags: Record<string, string> = {}; const bools = new Set<string>();
-  const BOOL = new Set(["master", "autospawn"]);
+  const BOOL = new Set(["master", "autospawn", "live"]);
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i]!;
     if (a.startsWith("--")) { const k = a.slice(2); if (BOOL.has(k)) bools.add(k); else flags[k] = argv[++i] ?? ""; }
@@ -46,7 +46,9 @@ export async function main(
   const cmd = argv[0];
 
   if (cmd === "register") {
-    const card = { id: as, name: as, spawn: { mode: "resumable", cwd: flags.cwd ?? process.cwd() }, autoSpawn: bools.has("master") ? false : true };
+    // --live: a Pattern-1 live member that connects over MCP. autoSpawn=false so the daemon
+    // never spawns a headless duplicate for it (offline → escalate via spawn_headless instead).
+    const card = { id: as, name: as, spawn: { mode: "resumable", cwd: flags.cwd ?? process.cwd() }, autoSpawn: bools.has("master") || bools.has("live") ? false : true };
     const a = await call("POST", "/agents", card);
     if (!a.ok) return dump(a);
     if (flags.group) await call("POST", "/groups", { name: flags.group, master: bools.has("master") });
