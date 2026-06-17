@@ -23,6 +23,25 @@ the part your sub-group needs) and `squad send --group <your-subgroup> --text ".
 sub-group reports back, aggregate and `squad send` a report up into your parent group. This is the
 army chain: company → platoon → squad, each leader refining one hop.
 
+## As a LIVE member (this session stays p1-ct, via MCP)
+
+Use this when *you* (an already-running Claude Code session) want to **be** an agent and receive
+orders/replies live in this session — no separate headless `claude` is spawned for you.
+
+1. Add the squad MCP server bound to your identity (once per session):
+   `claude mcp add --transport http squad http://127.0.0.1:4319/mcp --header "X-Squad-Agent: <id>"`
+2. Call the `squad` MCP tool **`join`** (`group`, optional `cwd`) — registers you as a *live member*
+   (`autoSpawn=false`, so the daemon never spawns a duplicate) and joins the group.
+3. **Loop on the blocking tool `next_message`** — it returns the moment a message arrives in one of
+   your groups (and consumes it):
+   `next_message → (order ⇒ do the work · reply ⇒ absorb it) → send(group, text) → next_message`
+4. A group is **duplex**: your master's orders arrive via `next_message`, and your replies (`send`)
+   reach the master's own parked `next_message`. Leaders refine-and-forward exactly as below, using
+   the `send` tool into their sub-group.
+
+If you'd rather pull manually instead of looping, the `Bash(squad:*)` CLI flow below still works
+(`squad inbox` / `squad read`). The MCP loop is for staying live and hands-free.
+
 ## As a master / coordinator
 
 - `squad register --as <id> --group <group> --master` — create a group and own it.
@@ -33,3 +52,6 @@ army chain: company → platoon → squad, each leader refining one hop.
     in a Claude Code Task/subagent prompt.
 - `squad send --group <group> --text "<order>"` — issue an order; slaves are woken (auto-spawn) or
   reply on their next turn. `squad inbox` / `squad read` to collect reports. `squad groups` to inspect.
+- A **live member** (MCP, above) receives your order in its own session instead of being spawned. If
+  the `send` MCP tool reports a recipient **offline**, decide deliberately whether to run it headless
+  via the `spawn_headless` tool — squad never falls back to a headless spawn on its own.

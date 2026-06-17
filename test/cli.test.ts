@@ -37,6 +37,22 @@ test("slave register joins the group; send → inbox → read advances cursor", 
   expect(JSON.parse((await run(["inbox"], "w")).out).length).toBe(0);   // caught up
 });
 
+test("register --live posts a live member (autoSpawn=false); plain slave is autoSpawn=true", async () => {
+  const db = freshDb();
+  const cfg = { turnBudget: 20, inboxPeek: 20, workdirRoot: "/", allowedTools: ["Read"], envDenylist: ["PATH"], maxConcurrentSlaves: 4, spawnRetries: 2, spawnTimeoutMs: 1000, pokeFallbackMs: 30000, claudeBin: "claude", serverUrl: "http://x", permissionMode: "" };
+  const orch = new Orchestrator(db, cfg as any, new FakeSpawnWorker(), new TestClock());
+  const app = buildApp({ db, cfg: cfg as any, orchestrator: orch, sse: new Sse(), now: () => 1 });
+  const cards: any[] = [];
+  const fetchImpl = async (req: Request) => {
+    if (req.method === "POST" && new URL(req.url).pathname === "/agents") cards.push(await req.clone().json());
+    return app(req);
+  };
+  await main(["register", "--as", "p1", "--group", "team", "--live"], { SQUAD_SERVER_URL: "http://x", SQUAD_AGENT_ID: "p1" }, fetchImpl, () => {});
+  await main(["register", "--as", "w", "--group", "team"], { SQUAD_SERVER_URL: "http://x", SQUAD_AGENT_ID: "w" }, fetchImpl, () => {});
+  expect(cards[0].autoSpawn).toBe(false); // --live
+  expect(cards[1].autoSpawn).toBe(true);  // plain slave
+});
+
 test("spawn invokes the launcher with repo/group/as", async () => {
   const { run, spawns } = harness();
   await run(["register", "--as", "boss", "--group", "team", "--master"]);
