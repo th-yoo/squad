@@ -68,6 +68,15 @@ test("brief prints a ready-to-embed subagent brief", async () => {
   expect(r.out).toContain("squad read --group team");
 });
 
+test("rename --to changes the caller's id (boss → main-ct), incl mastership", async () => {
+  const { run } = harness();
+  await run(["register", "--as", "boss", "--group", "ops", "--master"]);
+  const r = await run(["rename", "--to", "main-ct"], "boss");
+  expect(r.code).toBe(0);
+  const groups = JSON.parse((await run(["groups", "--as", "main-ct"])).out);
+  expect(groups).toEqual([{ name: "ops", masterId: "main-ct", members: ["main-ct"] }]);
+});
+
 test("read --group nonexistent returns code 1 (not silent [])", async () => {
   const { run } = harness();
   await run(["register", "--as", "alice", "--group", "myteam", "--master"]);

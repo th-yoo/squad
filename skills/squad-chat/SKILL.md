@@ -45,6 +45,8 @@ If you'd rather pull manually instead of looping, the `Bash(squad:*)` CLI flow b
 ## As a master / coordinator
 
 - `squad register --as <id> --group <group> --master` — create a group and own it.
+- Rename your id anytime: `squad rename --as <current> --to <new>` — moves mastership, memberships,
+  and cursors to the new id (message history keeps the old name). Like `/rename` for your session.
 - Launch slaves two ways:
   - **In another repo:** `squad spawn --repo <dir> --group <group> --as <id>` — starts a `claude`
     there that self-registers and participates.

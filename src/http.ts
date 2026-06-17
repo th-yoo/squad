@@ -8,7 +8,7 @@ import { dispatch } from "./dispatch.ts";
 import { resolveAgent } from "./auth.ts";
 import type { Orchestrator } from "./orchestrator.ts";
 import type { Sse } from "./sse.ts";
-import { sendBodySchema, type ValidationCfg } from "./types.ts";
+import { sendBodySchema, normalizeId, type ValidationCfg } from "./types.ts";
 import { z } from "zod";
 
 export interface AppCfg extends ValidationCfg { turnBudget: number; inboxPeek: number; }
@@ -105,6 +105,12 @@ export function buildApp(deps: AppDeps): (req: Request) => Promise<Response> {
       reg.setCursor(db, channelId, me, b.lastSeq);
       orchestrator.noteAgentActivity(me);
       return json({ ok: true });
+    }
+
+    if (method === "POST" && path === "/rename") {
+      const b = z.object({ to: z.string().min(1) }).parse(await body());
+      try { reg.renameAgent(db, me, b.to); return json({ ok: true, from: me, to: normalizeId(b.to) }); }
+      catch (e) { return err(400, String((e as Error).message)); }
     }
 
     if (method === "GET" && path === "/events") return sseResponse(sse, me);

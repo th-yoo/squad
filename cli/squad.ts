@@ -77,6 +77,8 @@ export async function main(
     return { code: 0, out: `spawning ${flags.as} in ${flags.repo} → group ${flags.group}` };
   }
   if (cmd === "brief") return { code: 0, out: briefText(flags.as ?? as, flags.group!) };
+  // rename the caller's id everywhere (id is set by --as / SQUAD_AGENT_ID, like /rename names a session)
+  if (cmd === "rename") return dump(await call("POST", "/rename", { to: flags.to }));
 
   return { code: 1, out: `unknown command: ${argv.join(" ")}` };
 }
