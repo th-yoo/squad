@@ -1,11 +1,10 @@
 import type { Database } from "bun:sqlite";
-import { randomUUID } from "node:crypto";
 import * as reg from "./registry.ts";
 import * as ch from "./channels.ts";
 import * as groups from "./groups.ts";
 import * as msg from "./messages.ts";
 import { CrossChannelIdError } from "./messages.ts";
-import { plan } from "./router.ts";
+import { dispatch } from "./dispatch.ts";
 import { resolveAgent } from "./auth.ts";
 import type { Orchestrator } from "./orchestrator.ts";
 import type { Sse } from "./sse.ts";
@@ -116,19 +115,6 @@ export function buildApp(deps: AppDeps): (req: Request) => Promise<Response> {
     return err(400, String((e as Error).message));
    }
   };
-}
-
-/** spec §7.4 + §7 steps 2–5: budget gate, then plan, then poke/spawn. */
-function dispatch(db: Database, cfg: AppCfg, orch: Orchestrator, sse: Sse, channelId: string, senderId: string, now: () => number) {
-  if (!ch.chargeTurnBudget(db, channelId)) {
-    msg.appendMessage(db, { id: randomUUID(), channelId, senderId: "system", role: "system", kind: "event", content: { type: "budget_exhausted" }, ts: now() });
-    return;
-  }
-  const infos = ch.recipientInfos(db, channelId, senderId);
-  const autoSpawnOf = new Map(infos.map((i) => [i.agentId, i.autoSpawn]));
-  const p = plan(infos, sse.warmAgents(), senderId);
-  for (const a of p.pokes) { sse.poke(a, { channelId }); if (autoSpawnOf.get(a)) orch.armFallback(a); }
-  for (const a of p.spawns) orch.enqueue(a);
 }
 
 function inbox(db: Database, agentId: string, peek: number) {

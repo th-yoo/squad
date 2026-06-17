@@ -3,6 +3,7 @@ import { openDb } from "./db.ts";
 import { Orchestrator } from "./orchestrator.ts";
 import { Sse } from "./sse.ts";
 import { buildApp } from "./http.ts";
+import { mcpMount } from "./mcp.ts";
 import { realSpawnWorker } from "./spawnWorker.ts";
 import { pruneOld } from "./retention.ts";
 import { homeFrom, writeRunFiles, clearRunFiles } from "./serverLifecycle.ts";
@@ -30,12 +31,16 @@ export async function boot(cfg: Config) {
   const sse = new Sse();
   const orchestrator = new Orchestrator(db, { ...cfg, serverUrl }, realSpawnWorker);
   const app = buildApp({ db, cfg: { ...cfg }, orchestrator, sse, healthProbe: () => claudeOk });
+  // Live members (Pattern 1) connect here as MCP clients; REST + Bash(squad:*) stay as-is.
+  const handleMcp = mcpMount({ db, cfg: { ...cfg }, sse, orch: orchestrator, now: () => Date.now() });
+  const fetch = (req: Request): Promise<Response> =>
+    new URL(req.url).pathname.startsWith("/mcp") ? handleMcp(req) : app(req);
 
   orchestrator.reconcile((pid) => { try { process.kill(pid, "SIGKILL"); } catch { /* gone */ } });
 
   let server;
   try {
-    server = Bun.serve({ hostname: cfg.bind, port: cfg.port, fetch: app, idleTimeout: 0 });
+    server = Bun.serve({ hostname: cfg.bind, port: cfg.port, fetch, idleTimeout: 0 });
   } catch {
     // single-flight loser: another daemon already bound the port. Exit cleanly; the winner serves.
     console.error(`squad daemon: ${serverUrl} already in use — another daemon is running. exiting.`);
