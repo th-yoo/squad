@@ -3,7 +3,7 @@ import { freshDb, FakeSpawnWorker, TestClock } from "./helpers.ts";
 import { Orchestrator } from "../src/orchestrator.ts";
 import { Sse } from "../src/sse.ts";
 import { buildApp } from "../src/http.ts";
-import { main, type SpawnReq } from "../cli/squad.ts";
+import { main, type SpawnReq, type AttachReq } from "../cli/squad.ts";
 
 function harness() {
   const db = freshDb();
@@ -13,9 +13,10 @@ function harness() {
   const orch = new Orchestrator(db, cfg as any, new FakeSpawnWorker(), new TestClock());
   const app = buildApp({ db, cfg: cfg as any, orchestrator: orch, sse: new Sse(), now: () => 1 });
   const spawns: SpawnReq[] = [];
+  const attaches: AttachReq[] = [];
   const run = (argv: string[], as?: string) =>
-    main(argv, { SQUAD_SERVER_URL: "http://x", ...(as ? { SQUAD_AGENT_ID: as } : {}) }, (req) => app(req), (r) => { spawns.push(r); });
-  return { run, spawns };
+    main(argv, { SQUAD_SERVER_URL: "http://x", ...(as ? { SQUAD_AGENT_ID: as } : {}) }, (req) => app(req), (r) => { spawns.push(r); }, (r) => { attaches.push(r); });
+  return { run, spawns, attaches };
 }
 
 test("register --master creates a group + seats the master", async () => {
@@ -51,6 +52,27 @@ test("register --live posts a live member (autoSpawn=false); plain slave is auto
   await main(["register", "--as", "w", "--group", "team"], { SQUAD_SERVER_URL: "http://x", SQUAD_AGENT_ID: "w" }, fetchImpl, () => {});
   expect(cards[0].autoSpawn).toBe(false); // --live
   expect(cards[1].autoSpawn).toBe(true);  // plain slave
+});
+
+test("attach invokes the tmux driver with id/room/cwd and a live-member brief", async () => {
+  const { run, attaches } = harness();
+  const r = await run(["attach", "p1", "drill", "--cwd", "/repos/x"], "boss");
+  expect(r.code).toBe(0);
+  expect(attaches.length).toBe(1);
+  const a = attaches[0]!;
+  expect(a.as).toBe("p1");
+  expect(a.group).toBe("drill");
+  expect(a.cwd).toBe("/repos/x");
+  expect(a.brief).toContain("join");          // live MCP brief, not the headless CLI brief
+  expect(a.brief).toContain("next_message");
+  expect(a.brief).toContain("drill");
+});
+
+test("attach without id/room is a usage error", async () => {
+  const { run, attaches } = harness();
+  const r = await run(["attach", "p1"], "boss");   // missing room
+  expect(r.code).toBe(1);
+  expect(attaches.length).toBe(0);
 });
 
 test("spawn invokes the launcher with repo/group/as", async () => {

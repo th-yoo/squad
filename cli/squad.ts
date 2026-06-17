@@ -4,6 +4,8 @@ import { randomUUID } from "node:crypto";
 type FetchLike = (req: Request) => Promise<Response>;
 export interface SpawnReq { repo: string; group: string; as: string; }
 type SpawnLike = (r: SpawnReq) => void;
+export interface AttachReq { as: string; group: string; cwd: string; serverUrl: string; brief: string; }
+type AttachLike = (r: AttachReq) => void | Promise<void>;
 interface CliEnv { SQUAD_SERVER_URL?: string; SQUAD_AGENT_ID?: string; }
 export interface CliResult { code: number; out: string }
 
@@ -27,14 +29,24 @@ const briefText = (as: string, group: string) =>
   `Always call squad read for any group you act on. If you command your own sub-group, ` +
   `refine the order and squad send it into that sub-group.`;
 
+// Brief for a LIVE member (attach): connects over SSE-MCP and loops next_message — not the headless CLI flow.
+const briefLive = (as: string, group: string) =>
+  `You are Squad live agent "${as}" in group "${group}". Use your squad MCP tools (not the CLI).\n` +
+  `1. Call the join tool with group "${group}".\n` +
+  `2. Call next_message — it blocks until an order arrives, then returns it.\n` +
+  `3. Do exactly what the order says, then call send with group "${group}" and text = your result.\n` +
+  `4. Call next_message again to await the next order. Loop. If you command a sub-group, refine the ` +
+  `order and send it into that sub-group, then report up.`;
+
 export async function main(
   argv: string[], env: CliEnv,
   fetchImpl: FetchLike = (r) => fetch(r),
   spawnImpl: SpawnLike = () => { throw new Error("no launcher"); },
+  attachImpl: AttachLike = () => { throw new Error("no attach driver"); },
 ): Promise<CliResult> {
   const base = env.SQUAD_SERVER_URL ?? "http://127.0.0.1:4319";
   const me = env.SQUAD_AGENT_ID ?? "";
-  const { flags, bools } = parseFlags(argv);
+  const { positional, flags, bools } = parseFlags(argv);
   const as = flags.as ?? me;
   const call = (method: string, path: string, body?: unknown): Promise<Response> =>
     fetchImpl(new Request(base + path, {
@@ -76,6 +88,14 @@ export async function main(
     spawnImpl({ repo: flags.repo!, group: flags.group!, as: flags.as! });
     return { code: 0, out: `spawning ${flags.as} in ${flags.repo} → group ${flags.group}` };
   }
+  if (cmd === "attach") {
+    // Launch a *watchable* live member: claude in a tmux window, bound to the SSE MCP as <id>,
+    // auto-driven to join <room> and loop next_message. Same SSE duplex; tmux is just the visible skin.
+    const id = positional[1]; const room = positional[2];
+    if (!id || !room) return { code: 1, out: "usage: squad attach <id> <room> [--cwd <dir>]" };
+    await attachImpl({ as: id, group: room, cwd: flags.cwd ?? process.cwd(), serverUrl: base, brief: briefLive(id, room) });
+    return { code: 0, out: `attaching ${id} → room ${room} in tmux window "${id}" (watch: tmux attach -t squad)` };
+  }
   if (cmd === "brief") return { code: 0, out: briefText(flags.as ?? as, flags.group!) };
   // rename the caller's id everywhere (id is set by --as / SQUAD_AGENT_ID, like /rename names a session)
   if (cmd === "rename") return dump(await call("POST", "/rename", { to: flags.to }));
@@ -108,7 +128,32 @@ if (import.meta.main) {
       Bun.spawn(["claude", "--output-format", "json", "--session-id", randomUUID(), "--allowedTools", "Bash(squad:*)", "-p", prompt],
         { cwd: r.repo, env: { ...process.env, SQUAD_SERVER_URL: baseUrl, SQUAD_AGENT_ID: r.as }, stdout: "ignore", stderr: "ignore" }).unref();
     };
-    const res = await main(argv, { ...process.env, SQUAD_SERVER_URL: baseUrl }, (req) => fetch(req), launcher);
+    // Watchable live member: claude in a tmux window on the SSE MCP, auto-driven to join + loop next_message.
+    const attach = async (r: AttachReq) => {
+      const { writeFileSync, mkdirSync } = await import("node:fs");
+      mkdirSync(`${home.dir}/attach`, { recursive: true });
+      const mcpCfg = `${home.dir}/attach/${r.as}.mcp.json`;
+      writeFileSync(mcpCfg, JSON.stringify({ mcpServers: { squad: { type: "sse", url: `${r.serverUrl}/mcp/sse`, headers: { "X-Squad-Agent": r.as } } } }));
+      const tools = "Bash(squad:*),mcp__squad__join,mcp__squad__next_message,mcp__squad__send,mcp__squad__inbox,mcp__squad__groups";
+      const script = `${home.dir}/attach/${r.as}.sh`;
+      writeFileSync(script, `#!/bin/sh\ncd ${r.cwd}\nexport SQUAD_SERVER_URL=${r.serverUrl}\nexport SQUAD_AGENT_ID=${r.as}\nexec claude --strict-mcp-config --mcp-config ${mcpCfg} --allowedTools "${tools}"\n`);
+      const T = (a: string[]) => Bun.spawnSync(["tmux", ...a]);
+      const has = T(["has-session", "-t", "squad"]).exitCode === 0;
+      const mk = has ? ["new-window", "-t", "squad", "-n", r.as] : ["new-session", "-d", "-s", "squad", "-n", r.as];
+      const pane = T([...mk, "-P", "-F", "#{pane_id}", `sh ${script}`]).stdout.toString().trim();
+      const cap = () => T(["capture-pane", "-pt", pane]).stdout.toString();
+      const sleep = (ms: number) => new Promise((res) => setTimeout(res, ms));
+      for (let i = 0; i < 60; i++) {                          // accept trust prompt, then wait for the input box
+        const s = cap();
+        if (/trust this folder/i.test(s)) T(["send-keys", "-t", pane, "Enter"]);
+        if (/auto mode on|for shortcuts/.test(s)) break;
+        await sleep(500);
+      }
+      T(["send-keys", "-t", pane, "-l", r.brief]);            // inject the live-member brief
+      await sleep(400);
+      T(["send-keys", "-t", pane, "Enter"]);
+    };
+    const res = await main(argv, { ...process.env, SQUAD_SERVER_URL: baseUrl }, (req) => fetch(req), launcher, attach);
     process.stdout.write(res.out + "\n");
     process.exit(res.code);
   }
