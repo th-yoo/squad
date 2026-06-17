@@ -92,7 +92,13 @@ if (import.meta.main) {
     const home = homeFrom(process.env);
     const baseUrl = await ensureServer(home, {
       probe: async (port) => { try { return (await fetch(`http://127.0.0.1:${port}/health`)).ok; } catch { return false; } },
-      start: () => { Bun.spawn(["bun", import.meta.path, "serve"], { stdout: "ignore", stderr: "ignore", stdin: "ignore" }).unref(); },
+      start: () => {
+        // Compiled standalone binary (`bun build --compile`) → re-exec self (no `bun` needed);
+        // dev (`bun cli/squad.ts`) → spawn `bun <script> serve`.
+        const compiled = import.meta.path.startsWith("/$bunfs");
+        const cmd = compiled ? [process.execPath, "serve"] : ["bun", import.meta.path, "serve"];
+        Bun.spawn(cmd, { stdout: "ignore", stderr: "ignore", stdin: "ignore" }).unref();
+      },
       waitMs: 5000, sleep: (ms) => new Promise((r) => setTimeout(r, ms)),
     });
     const launcher = (r: SpawnReq) => {

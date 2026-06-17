@@ -6,7 +6,9 @@
   "scripts": {
     "start": "bun run src/index.ts",
     "dev": "bun --watch run src/index.ts",
-    "test": "bun test"
+    "test": "bun test",
+    "build:bin": "sh scripts/build-bin.sh",
+    "build:bin:all": "sh scripts/build-bin.sh all"
   },
   "bin": {
     "squad": "./cli/squad.ts"
