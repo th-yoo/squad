@@ -149,10 +149,10 @@ test("attachScript: quotes expansions, lean dir, session flag, omits when null",
   const s = attachScript(base, "/cfg/p1.mcp.json", "/h/agent-config/p1", "--resume SID");
   expect(s).toContain('cd "/repos/my proj"');
   expect(s).toContain('export CLAUDE_CONFIG_DIR="/h/agent-config/p1"');
-  expect(s).toContain('exec claude --resume SID --strict-mcp-config --mcp-config "/cfg/p1.mcp.json"');
+  expect(s).toContain('exec claude -n "p1" --resume SID --strict-mcp-config --mcp-config "/cfg/p1.mcp.json"');
   const bare = attachScript(base, "/cfg/p1.mcp.json", null);
   expect(bare).not.toContain("CLAUDE_CONFIG_DIR");
-  expect(bare).toContain("exec claude --strict-mcp-config");   // no session flag
+  expect(bare).toContain('exec claude -n "p1" --strict-mcp-config');   // name set, no session flag
 });
 
 test("ensureSession: new → --session-id, second → --resume, --fresh → new id", () => {
@@ -165,6 +165,18 @@ test("ensureSession: new → --session-id, second → --resume, --fresh → new 
   const c = ensureSession(home, "p1", true);
   expect(c.flag.startsWith("--session-id ")).toBe(true);
   expect(c.sid).not.toBe(a.sid);
+  rmSync(root, { recursive: true, force: true });
+});
+
+test("ensureSession: blank/corrupt session file → fresh --session-id, never argless --resume", () => {
+  const root = mkdtempSync(`${tmpdir()}/squad-sess-`);
+  const home = { dir: root };
+  mkdirSync(`${root}/sessions`, { recursive: true });
+  writeFileSync(`${root}/sessions/p1`, "  \n");   // blank → must NOT yield `--resume ` with no id
+  const r = ensureSession(home, "p1");
+  expect(r.flag.startsWith("--session-id ")).toBe(true);
+  expect(r.sid.length).toBeGreaterThan(0);
+  expect(r.flag).not.toBe("--resume ");
   rmSync(root, { recursive: true, force: true });
 });
 

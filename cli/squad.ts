@@ -89,7 +89,13 @@ export function ensureAgentConfig(home: { dir: string }, id: string, cwd: string
 // session; later calls resume it. Headless one-shots pass fresh=true.
 export function ensureSession(home: { dir: string }, id: string, fresh = false): { flag: string; sid: string } {
   const path = `${home.dir}/sessions/${id}`;
-  if (!fresh && existsSync(path)) { const sid = readFileSync(path, "utf8").trim(); return { flag: `--resume ${sid}`, sid }; }
+  if (!fresh && existsSync(path)) {
+    const sid = readFileSync(path, "utf8").trim();
+    // Resume by the FULL stored UUID (globally unique → claude resolves it directly, no picker).
+    // A blank/corrupt file would make `--resume` argless → claude shows its session menu and the
+    // headless/tmux launch hangs; guard by falling through to a fresh `--session-id` instead.
+    if (sid) return { flag: `--resume ${sid}`, sid };
+  }
   mkdirSync(`${home.dir}/sessions`, { recursive: true });
   const sid = randomUUID();
   writeFileSync(path, sid);
@@ -97,13 +103,15 @@ export function ensureSession(home: { dir: string }, id: string, fresh = false):
 }
 
 // All shell expansions double-quoted (cwd/paths may contain spaces). sessionFlag = "--session-id <id>" | "--resume <id>" | "".
+// `-n <id>` sets the session DISPLAY name (prompt box, /resume picker, terminal title) — human-recognizable;
+// resume stays keyed on the unique uuid in sessionFlag (a name alone always opens claude's picker).
 export function attachScript(r: AttachReq, mcpCfg: string, configDir: string | null, sessionFlag = ""): string {
   const tools = "Bash(squad:*),mcp__squad__join,mcp__squad__next_message,mcp__squad__send,mcp__squad__inbox,mcp__squad__groups";
   const lean = configDir ? `export CLAUDE_CONFIG_DIR="${configDir}"\n` : "";  // lean: no plugins/hooks
   const sf = sessionFlag ? sessionFlag + " " : "";
   return `#!/bin/sh\ncd "${r.cwd}"\n${lean}` +
     `export SQUAD_SERVER_URL="${r.serverUrl}"\nexport SQUAD_AGENT_ID="${r.as}"\n` +
-    `exec claude ${sf}--strict-mcp-config --mcp-config "${mcpCfg}" --allowedTools "${tools}"\n`;
+    `exec claude -n "${r.as}" ${sf}--strict-mcp-config --mcp-config "${mcpCfg}" --allowedTools "${tools}"\n`;
 }
 
 export async function main(
@@ -242,7 +250,7 @@ if (import.meta.main) {
       const cfg = ensureAgentConfig(home, r.as, r.cwd);
       if (r.headless) {
         const { flag } = ensureSession(home, r.as, true);   // one-shot → always fresh
-        Bun.spawn(["claude", ...flag.split(" "), "--output-format", "json", "--allowedTools", "Bash(squad:*)", "-p", r.brief],
+        Bun.spawn(["claude", "-n", r.as, ...flag.split(" "), "--output-format", "json", "--allowedTools", "Bash(squad:*)", "-p", r.brief],
           { cwd: r.cwd, env: { ...process.env, ...(cfg ? { CLAUDE_CONFIG_DIR: cfg } : {}), SQUAD_SERVER_URL: r.serverUrl, SQUAD_AGENT_ID: r.as }, stdout: "ignore", stderr: "ignore" }).unref();
         return;
       }
