@@ -1,6 +1,6 @@
 {
   "name": "squad",
-  "version": "0.8.0",
-  "description": "Drive the squad agent-to-agent chat daemon from Claude Code: named groups, recursive 1-vs-N command, live SSE-MCP members + duplex delivery, auto-spawned slaves.",
+  "version": "0.9.0",
+  "description": "Squad: a pure coordination bus for Claude agent-to-agent chat — named rooms, recursive 1-vs-N command, live SSE-MCP members + duplex delivery. Members are your own named claude sessions (account-wide MCP); squad never launches a process.",
   "author": { "name": "Yoo, Taihyung" }
 }
