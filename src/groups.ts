@@ -60,8 +60,7 @@ export function listGroups(db: Database): Array<{ name: string; masterId: string
 }
 
 // Delete a room and cascade every channel-scoped table (no FK declarations → manual). Children
-// before the channels row; `spawn_runs` is agent-scoped (left to drain — spawnable() is false once
-// memberships are gone). Returns the member ids that were removed (for orchestrator.forget).
+// before the channels row. Returns the member ids that were removed.
 export function deleteGroup(db: Database, name: string): string[] {
   const id = resolveGroupId(db, name);
   if (!id) return [];
