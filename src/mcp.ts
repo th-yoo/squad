@@ -109,6 +109,12 @@ function buildMcpServer(tools: Tools, agentId: string, sessionId?: string): Serv
   server.setRequestHandler(CallToolRequestSchema, async (req) => {
     const name = req.params?.name as string;
     const a = (req.params?.arguments ?? {}) as Record<string, string>;
+    // Anonymous session (no SQUAD_AGENT_ID): identity tools are inert — return a benign error VALUE
+    // (resolved, NOT isError/throw) so claude neither hangs (next_message would park on "") nor enters
+    // a tool-failed retry. Only the read-only `groups` stays callable.
+    if (agentId === "" && name !== "groups") {
+      return { content: [{ type: "text", text: JSON.stringify({ error: "no SQUAD_AGENT_ID — this session isn't a squad member" }) }] };
+    }
     try {
       let result: unknown;
       switch (name) {
@@ -185,9 +191,12 @@ export function mcpMount(deps: ToolDeps): (req: Request) => Promise<Response> {
     const url = new URL(req.url);
 
     if (req.method === "GET" && url.pathname === "/mcp/sse") {
+      // Empty identity (account-wide MCP connecting in a normal session with no SQUAD_AGENT_ID) is NOT
+      // rejected: open the stream as an anonymous session ("") so claude shows the server connected,
+      // not failed. normalizeId throws on "" → only normalize a non-empty header; the identity tools
+      // guard on "" (return a benign error value) so an anonymous session is inert, never hangs.
       const raw = req.headers.get("x-squad-agent")?.trim();
-      if (!raw) return new Response(JSON.stringify({ error: "missing X-Squad-Agent" }), { status: 401, headers: { "content-type": "application/json" } });
-      const agentId = normalizeId(raw);
+      const agentId = raw ? normalizeId(raw) : "";
       const transport = new BunSseTransport("/mcp/messages");
       transport.onDisconnect = () => { sessions.delete(transport.sessionId); deps.sse.dropWaiter(agentId, transport.sessionId); };
       sessions.set(transport.sessionId, { transport, agentId });

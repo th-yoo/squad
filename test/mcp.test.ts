@@ -62,11 +62,12 @@ test("second next_message while one is parked rejects with already-parked", asyn
   await expect(tools.next_message({ agentId: "p1" })).rejects.toThrow("already-parked");
 });
 
-test("mcpMount GET /mcp/sse rejects with no X-Squad-Agent identity (401)", async () => {
+test("mcpMount GET /mcp/sse opens an ANONYMOUS stream when no X-Squad-Agent (account-wide, normal session)", async () => {
   const { db, cfg, sse } = fx();
   const handle = mcpMount({ db, cfg, sse, orch: { enqueue() {}, armFallback() {} } as any, now: () => 1 });
   const res = await handle(new Request("http://x/mcp/sse", { method: "GET" }));
-  expect(res.status).toBe(401);
+  expect(res.status).toBe(200);   // NOT 401 — claude shows the server connected, not failed
+  expect(res.headers.get("content-type")).toBe("text/event-stream");
 });
 
 test("mcpMount GET /mcp/sse with identity opens an SSE stream + endpoint event", async () => {
