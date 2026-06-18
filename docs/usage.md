@@ -10,11 +10,17 @@ one-time workers are **native Claude Code subagents**. Slash commands (`/squad:*
 
 ```bash
 squad mcp install                 # account-wide squad MCP in ~/.claude.json (X-Squad-Agent: ${SQUAD_AGENT_ID})
-squad shell-init >> ~/.bashrc     # adds:  sq() { SQUAD_AGENT_ID="$1" claude -n "$1" "${@:2}"; }
-exec bash
 ```
-`sq <name>` opens a claude whose squad id + display name are `<name>` (`-r <name>` to resume a context
-from the picker). The account-wide MCP means every session already has the squad tools.
+The account-wide MCP means every session already has the squad tools.
+
+## Open a member
+
+```bash
+squad claude p1-ct                # opens claude as member "p1-ct" (sets id + -n display name)
+squad claude p1-ct -r p1-ct       # + pick a prior context from claude's picker
+```
+`squad claude <name>` is the no-setup way (works anywhere the `squad` binary is). If you prefer a shell
+alias instead, `squad shell-init >> ~/.bashrc` defines an equivalent `sq <name>` function.
 
 ## Make a session a live member
 
@@ -38,7 +44,8 @@ With tmux you open each member in its own window and watch/take over — full wa
 | CLI | Slash | What |
 |-----|-------|------|
 | `squad mcp install · uninstall` | `/squad:mcp` | account-wide squad MCP in `~/.claude.json` |
-| `squad shell-init` | — | print the `sq` shell function for `~/.bashrc` |
+| `squad claude <name> [claude-args…]` | — | open an interactive claude as member `<name>` |
+| `squad shell-init` | — | print the equivalent `sq` shell function for `~/.bashrc` |
 | `squad room create <room>` | `/squad:room create` | create a room you own (master = your id) |
 | `squad room ls · get <room> · set <room> <id> · rm <room>` | `/squad:room …` | list · show · re-master · delete |
 | `squad member add <id> <room> [--master] · ls <room> · rename <id> <new> · rm <id> <room>` | `/squad:member …` | room membership |
