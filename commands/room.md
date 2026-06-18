@@ -1,16 +1,15 @@
 ---
-description: Create a squad room with the id you give it (you become its master)
+description: Squad rooms — create / ls / get / set / rm
 allowed-tools: Bash(squad:*)
-argument-hint: <room-id> [your-id]
+argument-hint: <create|ls|get|set|rm> [args]
 ---
 Arguments: $ARGUMENTS
 
-Interpret them as `<room-id>` (required — the room handle you choose, like a session name set by /rename)
-and an optional `<your-id>` (default: `boss`).
+Run `squad room $ARGUMENTS`. Verbs:
+- `create <room>` — create a room you own (master = your id; set it via `$SQUAD_AGENT_ID` or `--as <id>`).
+- `ls` — list rooms (master + members).
+- `get <room>` — one room: master, members, message count.
+- `set <room> <new-master-id>` — change the room's master.
+- `rm <room>` — delete the room (cascades members/messages).
 
-If no `<room-id>` was given, ask me for one and stop. Otherwise run, substituting the values:
-
-`squad register --as <your-id> --group <room-id> --master`
-
-Then report: **room id = `<room-id>`** (master `<your-id>`), and tell me slaves join it with
-`squad register --as <id> --group <room-id>` (or the `join` MCP tool with group `<room-id>`).
+If the verb or its required args are missing, ask me and stop. Then report the result.
