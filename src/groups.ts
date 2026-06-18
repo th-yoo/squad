@@ -58,3 +58,21 @@ export function listGroups(db: Database): Array<{ name: string; masterId: string
       members: db.query<{ agent_id: string }, [string]>("SELECT agent_id FROM memberships WHERE channel_id=?").all(r.id).map((m) => m.agent_id),
     }));
 }
+
+// Delete a room and cascade every channel-scoped table (no FK declarations → manual). Children
+// before the channels row; `spawn_runs` is agent-scoped (left to drain — spawnable() is false once
+// memberships are gone). Returns the member ids that were removed (for orchestrator.forget).
+export function deleteGroup(db: Database, name: string): string[] {
+  const id = resolveGroupId(db, name);
+  if (!id) return [];
+  const members = db.query<{ agent_id: string }, [string]>(
+    "SELECT agent_id FROM memberships WHERE channel_id=?").all(id).map((r) => r.agent_id);
+  db.transaction(() => {
+    db.run("DELETE FROM memberships WHERE channel_id=?", [id]);
+    db.run("DELETE FROM cursors WHERE channel_id=?", [id]);
+    db.run("DELETE FROM delivered WHERE channel_id=?", [id]);
+    db.run("DELETE FROM messages WHERE channel_id=?", [id]);
+    db.run("DELETE FROM channels WHERE id=?", [id]);
+  })();
+  return members;
+}
