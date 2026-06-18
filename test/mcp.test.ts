@@ -12,8 +12,7 @@ function fx() {
   reg.registerAgent(db, cfg, card("boss", false));
   groups.createGroup(db, cfg, "team", "boss");
   const sse = new Sse();
-  const orch: any = { enqueue() {}, armFallback() {} };
-  const tools = makeTools({ db, cfg, sse, orch, now: () => 1 });
+  const tools = makeTools({ db, cfg, sse, now: () => 1 });
   const join = (id: string) => { reg.registerAgent(db, cfg, card(id, false)); groups.joinGroup(db, "team", id); };
   return { db, cfg, sse, tools, join };
 }
@@ -64,7 +63,7 @@ test("second next_message while one is parked rejects with already-parked", asyn
 
 test("mcpMount GET /mcp/sse opens an ANONYMOUS stream when no X-Squad-Agent (account-wide, normal session)", async () => {
   const { db, cfg, sse } = fx();
-  const handle = mcpMount({ db, cfg, sse, orch: { enqueue() {}, armFallback() {} } as any, now: () => 1 });
+  const handle = mcpMount({ db, cfg, sse, now: () => 1 });
   const res = await handle(new Request("http://x/mcp/sse", { method: "GET" }));
   expect(res.status).toBe(200);   // NOT 401 — claude shows the server connected, not failed
   expect(res.headers.get("content-type")).toBe("text/event-stream");
@@ -72,7 +71,7 @@ test("mcpMount GET /mcp/sse opens an ANONYMOUS stream when no X-Squad-Agent (acc
 
 test("mcpMount GET /mcp/sse with identity opens an SSE stream + endpoint event", async () => {
   const { db, cfg, sse } = fx();
-  const handle = mcpMount({ db, cfg, sse, orch: { enqueue() {}, armFallback() {} } as any, now: () => 1 });
+  const handle = mcpMount({ db, cfg, sse, now: () => 1 });
   const res = await handle(new Request("http://x/mcp/sse", { method: "GET", headers: { "x-squad-agent": "boss" } }));
   expect(res.ok).toBe(true);
   expect(res.headers.get("content-type")).toContain("text/event-stream");

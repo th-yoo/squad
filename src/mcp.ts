@@ -10,7 +10,6 @@
 import type { Database } from "bun:sqlite";
 import { randomUUID } from "node:crypto";
 import type { Sse } from "./sse.ts";
-import type { Orchestrator } from "./orchestrator.ts";
 import type { AppCfg } from "./http.ts";
 import { dispatch } from "./dispatch.ts";
 import * as ch from "./channels.ts";
@@ -23,10 +22,10 @@ import type { Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
 import type { JSONRPCMessage } from "@modelcontextprotocol/sdk/types.js";
 import { ListToolsRequestSchema, CallToolRequestSchema } from "@modelcontextprotocol/sdk/types.js";
 
-export interface ToolDeps { db: Database; cfg: AppCfg; sse: Sse; orch: Orchestrator; now: () => number; }
+export interface ToolDeps { db: Database; cfg: AppCfg; sse: Sse; now: () => number; }
 
 export function makeTools(d: ToolDeps) {
-  const { db, cfg, sse, orch, now } = d;
+  const { db, cfg, sse, now } = d;
 
   const memberChannels = (agentId: string): string[] =>
     db.query<{ channel_id: string }, [string]>("SELECT channel_id FROM memberships WHERE agent_id=?").all(agentId).map((r) => r.channel_id);
@@ -59,7 +58,7 @@ export function makeTools(d: ToolDeps) {
       const recips = ch.recipientInfos(db, channelId, agentId).map((i) => i.agentId);
       const warmBefore = sse.warmAgents();
       msg.appendMessage(db, { id: randomUUID(), channelId, senderId: agentId, role: "agent", kind: "text", content: { text }, ts: now() });
-      dispatch(db, cfg, orch, sse, channelId, agentId, now);
+      dispatch(db, cfg, sse, channelId, agentId, now);
       return { delivered: recips.map((to) => ({ to, status: warmBefore.has(to) ? "warm" : "offline" })) };
     },
 
@@ -85,9 +84,6 @@ export function makeTools(d: ToolDeps) {
     },
 
     groups: () => ({ groups: groups.listGroups(db) }),
-
-    /** Explicit, user-confirmed Pattern-2 escalation. Never called automatically. */
-    spawn_headless: ({ agentId }: { agentId: string }) => { orch.enqueue(agentId); return { spawning: agentId }; },
   };
 }
 
@@ -97,7 +93,6 @@ const TOOL_SCHEMAS = [
   { name: "inbox", description: "Non-blocking peek of unread per group.", inputSchema: { type: "object", properties: {} } },
   { name: "join", description: "Join a group as a live member.", inputSchema: { type: "object", properties: { group: { type: "string" }, cwd: { type: "string" } }, required: ["group"] } },
   { name: "groups", description: "List groups and members.", inputSchema: { type: "object", properties: {} } },
-  { name: "spawn_headless", description: "Escalation: spawn a headless worker for an offline agent (user-confirmed).", inputSchema: { type: "object", properties: { agent: { type: "string" } }, required: ["agent"] } },
 ] as const;
 
 type Tools = ReturnType<typeof makeTools>;
@@ -123,7 +118,6 @@ function buildMcpServer(tools: Tools, agentId: string, sessionId?: string): Serv
         case "inbox": result = tools.inbox({ agentId }); break;
         case "join": result = tools.join({ agentId, group: a.group!, cwd: a.cwd ?? process.cwd() }); break;
         case "groups": result = tools.groups(); break;
-        case "spawn_headless": result = tools.spawn_headless({ agentId: normalizeId(a.agent!) }); break;
         default: return { content: [{ type: "text", text: `unknown tool ${name}` }], isError: true };
       }
       return { content: [{ type: "text", text: JSON.stringify(result) }] };

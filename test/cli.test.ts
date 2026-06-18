@@ -1,6 +1,5 @@
 import { test, expect } from "bun:test";
-import { freshDb, FakeSpawnWorker, TestClock } from "./helpers.ts";
-import { Orchestrator } from "../src/orchestrator.ts";
+import { freshDb } from "./helpers.ts";
 import { Sse } from "../src/sse.ts";
 import { buildApp } from "../src/http.ts";
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync, lstatSync, readFileSync } from "node:fs";
@@ -9,9 +8,8 @@ import { main, agentClaudeJson, attachScript, ensureAgentConfig, ensureSession, 
 
 function harness() {
   const db = freshDb();
-  const cfg = { turnBudget: 20, inboxPeek: 20, workdirRoot: "/", allowedTools: ["Read"], envDenylist: ["PATH"], maxConcurrentSlaves: 4, spawnRetries: 2, spawnTimeoutMs: 1000, pokeFallbackMs: 30000, claudeBin: "claude", serverUrl: "http://x", permissionMode: "" };
-  const orch = new Orchestrator(db, cfg as any, new FakeSpawnWorker(), new TestClock());
-  const app = buildApp({ db, cfg: cfg as any, orchestrator: orch, sse: new Sse(), now: () => 1 });
+  const cfg = { turnBudget: 20, inboxPeek: 20, workdirRoot: "/", allowedTools: ["Read"], envDenylist: ["PATH"] };
+  const app = buildApp({ db, cfg: cfg as any, sse: new Sse(), now: () => 1 });
   const ups: UpReq[] = [];
   const downs: DownReq[] = [];
   const run = (argv: string[], as?: string) =>
@@ -39,9 +37,8 @@ test("member add joins; msg send → inbox → read advances cursor", async () =
 
 test("member add --live → autoSpawn false; plain → true", async () => {
   const db = freshDb();
-  const cfg = { turnBudget: 20, inboxPeek: 20, workdirRoot: "/", allowedTools: ["Read"], envDenylist: ["PATH"], maxConcurrentSlaves: 4, spawnRetries: 2, spawnTimeoutMs: 1000, pokeFallbackMs: 30000, claudeBin: "claude", serverUrl: "http://x", permissionMode: "" };
-  const orch = new Orchestrator(db, cfg as any, new FakeSpawnWorker(), new TestClock());
-  const app = buildApp({ db, cfg: cfg as any, orchestrator: orch, sse: new Sse(), now: () => 1 });
+  const cfg = { turnBudget: 20, inboxPeek: 20, workdirRoot: "/", allowedTools: ["Read"], envDenylist: ["PATH"] };
+  const app = buildApp({ db, cfg: cfg as any, sse: new Sse(), now: () => 1 });
   const cards: any[] = [];
   const fetchImpl = async (req: Request) => {
     if (req.method === "POST" && new URL(req.url).pathname === "/agents") cards.push(await req.clone().json());
