@@ -30,8 +30,7 @@ test("renameAgent rejects a collision and a missing agent", () => {
 
 test("POST /rename renames the calling agent", async () => {
   const db = openDb(":memory:");
-  const orch: any = { enqueue() {}, armFallback() {}, noteAgentActivity() {} };
-  const app = buildApp({ db, cfg: { ...cfg, inboxPeek: 5 } as any, orchestrator: orch, sse: new Sse(), now: () => 1 });
+  const app = buildApp({ db, cfg: { ...cfg, inboxPeek: 5 } as any, sse: new Sse(), now: () => 1 });
   await app(new Request("http://x/agents", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(card("boss")) }));
   const res = await app(new Request("http://x/rename", { method: "POST", headers: { "content-type": "application/json", "x-squad-agent": "boss" }, body: JSON.stringify({ to: "main-ct" }) }));
   expect(res.ok).toBe(true);

@@ -1,14 +1,12 @@
 import { test, expect } from "bun:test";
-import { freshDb, FakeSpawnWorker, TestClock } from "./helpers.ts";
-import { Orchestrator } from "../src/orchestrator.ts";
+import { freshDb } from "./helpers.ts";
 import { Sse } from "../src/sse.ts";
 import { buildApp } from "../src/http.ts";
 
 function harness() {
   const db = freshDb();
-  const cfg = { turnBudget: 20, inboxPeek: 20, workdirRoot: "/", allowedTools: ["Read"], envDenylist: ["PATH"], maxConcurrentSlaves: 4, spawnRetries: 2, spawnTimeoutMs: 1000, pokeFallbackMs: 30000, claudeBin: "claude", serverUrl: "http://x", permissionMode: "" };
-  const orch = new Orchestrator(db, cfg as any, new FakeSpawnWorker(), new TestClock());
-  const app = buildApp({ db, cfg: cfg as any, orchestrator: orch, sse: new Sse(), now: () => 1 });
+  const cfg = { turnBudget: 20, inboxPeek: 20, workdirRoot: "/", allowedTools: ["Read"], envDenylist: ["PATH"] };
+  const app = buildApp({ db, cfg: cfg as any, sse: new Sse(), now: () => 1 });
   const req = (method: string, path: string, as: string, body?: unknown) =>
     app(new Request("http://x" + path, { method, headers: { "X-Squad-Agent": as, "content-type": "application/json" }, body: body === undefined ? undefined : JSON.stringify(body) }));
   const reg = (id: string) => req("POST", "/agents", id, { id, name: id, spawn: { mode: "resumable", cwd: "/" }, autoSpawn: false });

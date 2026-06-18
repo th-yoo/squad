@@ -1,22 +1,14 @@
 import { test, expect } from "bun:test";
-import { freshDb, FakeSpawnWorker, TestClock } from "./helpers.ts";
-import { Orchestrator } from "../src/orchestrator.ts";
+import { freshDb } from "./helpers.ts";
 import { Sse } from "../src/sse.ts";
 import { buildApp } from "../src/http.ts";
 
 function makeApp() {
   const db = freshDb();
-  const cfg = {
-    turnBudget: 20, inboxPeek: 20, workdirRoot: "/work",
-    allowedTools: ["Read"], envDenylist: ["PATH"],
-    maxConcurrentSlaves: 4, spawnRetries: 2, spawnTimeoutMs: 1000, pokeFallbackMs: 30000,
-    claudeBin: "claude", serverUrl: "http://x", permissionMode: "",
-  };
-  const worker = new FakeSpawnWorker();
+  const cfg = { turnBudget: 20, inboxPeek: 20, workdirRoot: "/work", allowedTools: ["Read"], envDenylist: ["PATH"] };
   const sse = new Sse();
-  const orch = new Orchestrator(db, cfg as any, worker, new TestClock());
-  const app = buildApp({ db, cfg: cfg as any, orchestrator: orch, sse, now: () => 1 });
-  return { db, app, worker, orch };
+  const app = buildApp({ db, cfg: cfg as any, sse, now: () => 1 });
+  return { db, app, sse };
 }
 // req helper: identity via X-Squad-Agent header
 const R = (method: string, path: string, as: string | null, body?: unknown) =>
@@ -34,16 +26,16 @@ test("open registration needs no token", async () => {
   expect((await register(app, "alice")).status).toBe(200);
 });
 
-test("create group (as master) then a slave joins; send wakes the cold slave", async () => {
-  const { app, worker, orch } = makeApp();
+test("create group (as master) then a slave joins; send to an OFFLINE slave queues it (pure bus)", async () => {
+  const { app } = makeApp();
   await register(app, "boss", false);
   await register(app, "w", true);
   await app(R("POST", "/groups", "boss", { name: "team", master: true }));
   await app(R("POST", "/groups/team/join", "w"));
   const send = await app(R("POST", "/groups/team/messages", "boss", { id: "m1", text: "do it" }));
-  expect(send.status).toBe(200);
-  await orch.idle();
-  expect(worker.calls.map((c) => c.agentId)).toEqual(["w"]); // cold autoSpawn slave spawned; boss not
+  expect(send.status).toBe(200);                                  // delivered to the bus — no spawn
+  const ib = await (await app(R("GET", "/inbox", "w"))).json() as any[];
+  expect(ib[0].group).toBe("team"); expect(ib[0].unread).toBe(1);  // w (offline) reads it later
 });
 
 test("non-member cannot send to a group (403)", async () => {

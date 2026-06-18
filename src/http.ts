@@ -6,15 +6,14 @@ import * as msg from "./messages.ts";
 import { CrossChannelIdError } from "./messages.ts";
 import { dispatch } from "./dispatch.ts";
 import { resolveAgent } from "./auth.ts";
-import type { Orchestrator } from "./orchestrator.ts";
 import type { Sse } from "./sse.ts";
 import { sendBodySchema, normalizeId, type ValidationCfg } from "./types.ts";
 import { z } from "zod";
 
 export interface AppCfg extends ValidationCfg { turnBudget: number; inboxPeek: number; }
 export interface AppDeps {
-  db: Database; cfg: AppCfg; orchestrator: Orchestrator; sse: Sse;
-  now?: () => number; healthProbe?: () => boolean;
+  db: Database; cfg: AppCfg; sse: Sse;
+  now?: () => number;
 }
 
 const json = (data: unknown, status = 200) =>
@@ -25,7 +24,7 @@ const groupCreateSchema = z.object({ name: z.string().min(1), master: z.boolean(
 const cursorSchema = z.object({ group: z.string().min(1), lastSeq: z.number().int().nonnegative() });
 
 export function buildApp(deps: AppDeps): (req: Request) => Promise<Response> {
-  const { db, cfg, orchestrator, sse } = deps;
+  const { db, cfg, sse } = deps;
   const now = deps.now ?? (() => Date.now());
 
   return async function handle(req: Request): Promise<Response> {
@@ -36,7 +35,7 @@ export function buildApp(deps: AppDeps): (req: Request) => Promise<Response> {
     const body = async () => (req.body ? await req.json() : {});
 
     if (method === "GET" && path === "/health") {
-      return json({ ok: true, claude: deps.healthProbe ? deps.healthProbe() : null });
+      return json({ ok: true });
     }
 
     // Open registration (no identity required to create your own card).
@@ -78,7 +77,7 @@ export function buildApp(deps: AppDeps): (req: Request) => Promise<Response> {
           id: sb.id, channelId, senderId: me, role: "agent", kind: sb.kind,
           content: sb.content ?? { text: sb.text }, inReplyTo: sb.inReplyTo ?? null, ts: now(),
         });
-        dispatch(db, cfg, orchestrator, sse, channelId, me, now);
+        dispatch(db, cfg, sse, channelId, me, now);
         return json(stored);
       } catch (e) {
         if (e instanceof CrossChannelIdError) return err(409, "message id already used in another channel");
@@ -115,7 +114,6 @@ export function buildApp(deps: AppDeps): (req: Request) => Promise<Response> {
       if (!ch.isMember(db, channelId, me)) return err(403, "not a member");
       const target = normalizeId(memberRmMatch[2]!);
       ch.removeMember(db, channelId, target);
-      orchestrator.forget(target);
       return json({ ok: true, removed: target, group: memberRmMatch[1]! });
     }
     // room get — name, master, member infos, message count
@@ -125,13 +123,12 @@ export function buildApp(deps: AppDeps): (req: Request) => Promise<Response> {
       if (!g) return err(404, "no such group");
       return json({ name: g.name, masterId: g.masterId, members: ch.recipients(db, g.channelId), messageCount: ch.maxSeq(db, g.channelId) });
     }
-    // room rm — open to any member; cascades, then forgets each removed member
+    // room rm — open to any member; cascades all channel-scoped rows
     if (method === "DELETE" && roomMatch) {
       const channelId = groups.resolveGroupId(db, roomMatch[1]!);
       if (!channelId) return err(404, "no such group");
       if (!ch.isMember(db, channelId, me)) return err(403, "not a member");
       const members = groups.deleteGroup(db, roomMatch[1]!);
-      for (const m of members) orchestrator.forget(m);
       return json({ ok: true, deleted: roomMatch[1]!, members });
     }
 
@@ -146,7 +143,6 @@ export function buildApp(deps: AppDeps): (req: Request) => Promise<Response> {
       const max = ch.maxSeq(db, channelId);
       if (b.lastSeq < cur || b.lastSeq > max) return err(400, "invalid cursor advance");
       reg.setCursor(db, channelId, me, b.lastSeq);
-      orchestrator.noteAgentActivity(me);
       return json({ ok: true });
     }
 
