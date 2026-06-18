@@ -25,19 +25,6 @@ export function registerAgent(db: Database, cfg: ValidationCfg, input: unknown):
   return { card, token };
 }
 
-export function resetToken(db: Database, agentId: string): string | null {
-  if (!getAgent(db, agentId)) return null;
-  const token = randomUUID();
-  db.run("UPDATE agents SET token_hash=? WHERE id=?", [sha256(token), agentId]);
-  return token;
-}
-
-export function verifyToken(db: Database, token: string): string | null {
-  const row = db.query<{ id: string }, [string]>(
-    "SELECT id FROM agents WHERE token_hash=?").get(sha256(token));
-  return row?.id ?? null;
-}
-
 export function getAgent(db: Database, id: string): AgentRow | null {
   const r = db.query<any, [string]>("SELECT * FROM agents WHERE id=?").get(id);
   if (!r) return null;
@@ -52,21 +39,10 @@ export function listAgents(db: Database): AgentRow[] {
     .map((r) => getAgent(db, r.id)!);
 }
 
-export function getSessionId(db: Database, id: string): string | null {
-  return db.query<{ session_id: string | null }, [string]>(
-    "SELECT session_id FROM agents WHERE id=?").get(id)?.session_id ?? null;
-}
-export function setSessionId(db: Database, id: string, sessionId: string): void {
-  db.run("UPDATE agents SET session_id=? WHERE id=?", [sessionId, id]);
-}
-export function setSpawnDisabled(db: Database, id: string, disabled: boolean): void {
-  db.run("UPDATE agents SET spawn_disabled=? WHERE id=?", [disabled ? 1 : 0, id]);
-}
-
 /**
  * Rename an agent id everywhere it's a key — agents, memberships, channels.master_id, cursors,
- * delivered, spawn_runs — atomically (also patches card.id/name). Message history (sender_id) is
- * left as-is. Throws if `oldId` is absent or `newId` already exists.
+ * delivered — atomically (also patches card.id/name). Message history (sender_id) is left as-is.
+ * Throws if `oldId` is absent or `newId` already exists.
  */
 export function renameAgent(db: Database, oldRaw: string, newRaw: string): void {
   const oldId = normalizeId(oldRaw);
@@ -86,7 +62,6 @@ export function renameAgent(db: Database, oldRaw: string, newRaw: string): void 
     db.run("UPDATE channels SET master_id=? WHERE master_id=?", [newId, oldId]);
     db.run("UPDATE cursors SET agent_id=? WHERE agent_id=?", [newId, oldId]);
     db.run("UPDATE delivered SET agent_id=? WHERE agent_id=?", [newId, oldId]);
-    db.run("UPDATE spawn_runs SET agent_id=? WHERE agent_id=?", [newId, oldId]);
   })();
 }
 

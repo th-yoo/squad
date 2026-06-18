@@ -5,12 +5,11 @@ test("openDb creates all tables and the partial unique index", () => {
   const db = openDb(":memory:");
   const tables = db.query<{ name: string }, []>(
     "SELECT name FROM sqlite_master WHERE type='table' ORDER BY name").all().map((r) => r.name);
-  for (const t of ["agents", "channels", "cursors", "delivered", "memberships", "messages", "spawn_runs"]) {
+  for (const t of ["agents", "channels", "cursors", "delivered", "memberships", "messages"]) {
     expect(tables).toContain(t);
   }
   const idx = db.query<{ name: string }, []>(
     "SELECT name FROM sqlite_master WHERE type='index'").all().map((r) => r.name);
-  expect(idx).toContain("sr_one_running");
   expect(idx).toContain("msg_chan_seq");
 });
 
