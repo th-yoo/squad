@@ -70,6 +70,20 @@ test("attach invokes the tmux driver with id/room/cwd and a live-member brief", 
   expect(a.brief).toContain("drill");
 });
 
+test("attach --master seats the id as room master and injects the master brief", async () => {
+  const { run, attaches } = harness();
+  const r = await run(["attach", "cmd", "drill", "--master"], "boss");   // caller is "boss", target is "cmd"
+  expect(r.code).toBe(0);
+  expect(attaches.length).toBe(1);
+  const a = attaches[0]!;
+  expect(a.as).toBe("cmd");
+  expect(a.brief).toContain("MASTER");                    // master brief…
+  expect(a.brief).not.toContain("Call the join tool");    // …not the slave brief
+  // the room is owned by cmd (the target id), not boss (the caller)
+  const groups = JSON.parse((await run(["groups", "--as", "cmd"])).out);
+  expect(groups).toEqual([{ name: "drill", masterId: "cmd", members: ["cmd"] }]);
+});
+
 test("attach without id/room is a usage error", async () => {
   const { run, attaches } = harness();
   const r = await run(["attach", "p1"], "boss");   // missing room
