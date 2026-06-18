@@ -167,6 +167,18 @@ if (import.meta.main) {
       },
       waitMs: 5000, sleep: (ms) => new Promise((r) => setTimeout(r, ms)),
     });
+    if (argv[0] === "claude") {
+      // `squad claude <name> [claude-args...]` — open an interactive claude AS squad member <name>:
+      // sets SQUAD_AGENT_ID + the -n display name, then hands the terminal to claude. With the
+      // account-wide squad MCP (`squad mcp install`), the session identifies as <name>. No shell fn needed.
+      const name = argv[1];
+      if (!name) { process.stderr.write("usage: squad claude <name> [claude-args...]\n"); process.exit(1); }
+      const proc = Bun.spawn(["claude", "-n", name, ...argv.slice(2)], {
+        stdin: "inherit", stdout: "inherit", stderr: "inherit",
+        env: { ...process.env, SQUAD_AGENT_ID: name },
+      });
+      process.exit(await proc.exited);
+    }
     const res = await main(argv, { ...process.env, SQUAD_SERVER_URL: baseUrl }, (req) => fetch(req));
     process.stdout.write(res.out + "\n");
     process.exit(res.code);
