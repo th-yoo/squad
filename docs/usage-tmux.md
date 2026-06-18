@@ -1,141 +1,113 @@
-# Squad — tmux operator manual
+# Squad — tmux operator manual (account-wide MCP, manual named members)
 
-Run a whole squad inside **one tmux session**: your operator cockpit, a master, and slave agents —
-each a window you can watch and take over. Commands are hierarchical: `squad <noun> <verb>`.
+Run a whole squad in **one tmux session**: a cockpit, a master, and slave agents — each a window you
+open yourself, named, with the squad tools available account-wide. Squad **never launches a process**;
+it's a coordination bus. You open each member; one skill joins it to a room.
 
-## Mental model
+## Model
 
 | Window | Who | Role |
 |--------|-----|------|
-| `main-ct` | **you** | cockpit — decide goals, watch, intervene. A normal `claude` session (full config). |
-| `cmd` | master **agent** | owns a room, turns goals → orders, collects replies. Lean. Operator-driven from its window. |
-| `w1`, `w2`, … | slave **agents** | do the work, reply, loop. Lean. |
+| `main-ct` | **you** | cockpit — decide goals, watch, intervene |
+| `cmd` | master agent | owns a room, turns goals → orders, collects replies (loops `next_message`) |
+| `w1`, `w2`, … | slave agents | do the work, reply, loop |
 
-- All windows live in one tmux session named **`squad`** — flip with `Ctrl-b w`.
-- `squad up`-launched agents run **lean** (no plugins/hooks; share your OAuth) and **resumable** (a
-  stable session id, so `down` then `up` resumes their context). Your `main-ct` session is untouched.
-- **Auto-wake = an agent parked in `next_message`, over SSE — not tmux.** Masters and slaves both loop
-  `next_message`. tmux is for *watching* and *interrupting*.
-- The daemon auto-starts on the first `squad` command (port 4319).
+- Every member is **your own claude session**, opened with the `sq <name>` function → its squad id and
+  display name are `<name>`. The squad MCP is **account-wide**, so the tools are already there.
+- **Auto-wake = a member parked in `next_message` over SSE** — masters and slaves both loop it. tmux is
+  for *watching* and *interrupting*.
+- The daemon auto-starts on the first `squad` command (port 4319). If it's down, the squad MCP shows
+  **disconnected** and the tools are absent — start it with `squad serve`.
 
-**Two ways to type the same command.** From inside a `claude` window (your cockpit `main-ct`) use the
-`/squad:*` **skills**; from a plain shell window use the `squad …` **CLI**. They are identical — a
-skill just runs the matching CLI line. This manual shows both; pick whichever window you're in.
+## One-time setup
 
-| Skill (in a claude window) | CLI (in a shell window) |
-|---|---|
-| `/squad:room <create\|ls\|get\|set\|rm> …` | `squad room …` |
-| `/squad:member <add\|ls\|rename\|rm> …` | `squad member …` |
-| `/squad:up <id> <room> [flags]` | `squad up …` |
-| `/squad:down <id> [room] [--rm]` | `squad down …` |
-| `/squad:msg <send\|read\|inbox> …` | `squad msg …` |
-| `/squad:status` · `/squad:collect` | `squad status` · (read-all) |
+```bash
+squad mcp install                 # account-wide squad MCP in ~/.claude.json (X-Squad-Agent: ${SQUAD_AGENT_ID})
+squad shell-init >> ~/.bashrc     # adds:  sq() { SQUAD_AGENT_ID="$1" claude -n "$1" "${@:2}"; }
+exec bash                         # reload so `sq` + the new MCP are live
+```
+`sq <name>` opens a claude whose squad identity **and** display name are `<name>` (add `-r <name>` to
+pick a prior context from claude's picker).
 
 ## tmux cheat-sheet (prefix `Ctrl-b`)
 
 ```
-Ctrl-b w        list / pick windows          Ctrl-b c        new (shell) window
-Ctrl-b n / p    next / previous window       Ctrl-b [        scroll mode (q quits)
-Ctrl-b 0..9     jump to window N             Ctrl-b d        detach (leaves it running)
-tmux attach -t squad        reattach later   tmux ls         list sessions
+Ctrl-b w  pick window    Ctrl-b c  new window    Ctrl-b d  detach    Ctrl-b [  scroll
+tmux attach -t squad     reattach later
 ```
 
 ## Step 1 — workspace + cockpit
 
-Name the tmux session `squad` so everything you launch lands in it:
+```bash
+tmux new -s squad        # window 0
+# (your cockpit; just a normal claude or shell — it's where you watch from)
+```
+
+## Step 2 — bring up the team (each in its own window)
+
+Open a window (`Ctrl-b c`) per member and run:
 
 ```bash
-$ tmux new -s squad          # the shared workspace (window 0)
-$ export SQUAD_AGENT_ID=main-ct   # so squad commands act as main-ct (no per-command --as)
-$ claude -r main-ct          # window 0 = your cockpit
+sq cmd                            # window: master "cmd"
+#   in it:  /squad:join whirick --master      (claims the room, loops next_message, aggregates)
+sq w1                             # window: slave "w1"
+#   in it:  /squad:join whirick
+sq w2
+#   in it:  /squad:join whirick
 ```
 
-## Step 2 — bring up the team
+`/squad:join` calls the `join` tool and loops `next_message`. `--master` first runs
+`squad room create whirick` to own the room, then waits for a goal you type in its window.
 
-**From your cockpit (type the skills right in the `main-ct` window):**
-
-```
-/squad:up cmd whirick --master --repo ~/work/ctl   # window "cmd": master, owns room "whirick"
-/squad:up w1  whirick --repo ~/work/p1             # window "w1": slave
-/squad:up w2  whirick --repo ~/work/p2             # window "w2": slave
-/squad:room get whirick                            # master=cmd, members=[cmd,w1,w2]
-```
-
-Equivalently, from a shell window (`Ctrl-b c`) — `/squad:up cmd …` ⇒ `squad up cmd …`:
-
-```bash
-squad up cmd whirick --master --repo ~/work/ctl
-squad up w1  whirick --repo ~/work/p1
-squad up w2  whirick --repo ~/work/p2
-squad room get whirick
-```
-
-`cmd` comes up *"ready as MASTER … waiting for your goal"*; `w1`/`w2` join and park on `next_message`.
+Inspect from anywhere: `squad room get whirick` → master + members; `squad member ls whirick`.
 
 ## Step 3 — drive
 
-**A — through the master (it aggregates).** `Ctrl-b w → cmd`, type a goal:
+**A — through the master.** `Ctrl-b w → cmd`, type a goal:
 ```
 Each slave: pick a distinct prime under 100. Collect them and report the list.
 ```
-`cmd` breaks it into orders, sends them, the slaves reply, and `cmd` collects via `next_message` and
-reports back in its own window.
+`cmd` breaks it into orders, `send`s them, slaves reply, `cmd` collects via `next_message` and reports
+back in its window.
 
-**B — order slaves directly.** From your cockpit (skills) or a shell (CLI):
-```
-/squad:msg send whirick "Compute 6*7, reply with the number."
-/squad:msg read whirick           # replies (advances cursor)   ·  or /squad:collect for all rooms
-```
+**B — order a room directly** (from the cockpit or any shell):
 ```bash
 squad msg send whirick "Compute 6*7, reply with the number."
-squad msg read whirick
+squad msg read whirick            # replies (advances your cursor)
 ```
 
 ## Step 4 — watch / take over / interrupt
 
-- Watch: `Ctrl-b w` → the window. Take over: just type in it (shared keyboard).
-- **Interrupt a busy agent**: focus its window, `Esc` / `Ctrl-c` — *why the master is in tmux*: a
-  parked agent is woken by SSE, but redirecting one mid-thought needs its terminal.
-- **Recursive squads**: any slave can master a sub-room — `squad up lead subteam --master`, then
-  `squad up s1 subteam` … — refining orders down and reporting up.
+- Watch: `Ctrl-b w` → the window. Take over: type in it (shared keyboard).
+- **Interrupt a busy member**: focus its window, `Esc`/`Ctrl-c` — the reason members live in tmux: a
+  parked member is woken by SSE, but redirecting one mid-thought needs its terminal.
+- **Recursive**: any slave can own a sub-room — in `w1`'s window, `/squad:join subteam --master`, then
+  open `sq s1` … `/squad:join subteam`. `w1` refines orders down and reports up.
 
-## Step 5 — detach / reattach / teardown
+## Step 5 — teardown
 
-```
-/squad:down w2 whirick --rm           # (skills) stop a window + remove membership + purge session
-/squad:room rm whirick                #          delete the room (cascades members/messages)
-```
 ```bash
-Ctrl-b d                              # leave it all running (tmux key, not a squad command)
-tmux attach -t squad                  # come back later
-squad down w2 whirick --rm            # (CLI) same as /squad:down above
-squad room rm whirick
-tmux kill-session -t squad            # retire the whole tmux session
+squad member rm w2 whirick        # remove a member from the room
+squad room rm whirick             # delete the room (cascades members/messages)
+# close a member: just exit its claude (Ctrl-b & kills the window). Its orders queue until reopened.
+tmux kill-session -t squad        # retire the whole session
 ```
 
-`squad down <id>` (no `--rm`) keeps the saved session, so `squad up <id> <room>` later **resumes**
-that agent's context. `--rm` purges it for a clean slate.
+A member that's closed isn't auto-relaunched (squad launches nothing) — its room orders **queue** in
+the daemon until you reopen that named session (`sq <name>` + `/squad:join`) and it reads/loops.
 
 ## Quick reference
 
-Skills (in a claude window) and CLI (in a shell window) are interchangeable — same effect.
-
-| Action | Skill | CLI |
-|---|---|---|
-| watchable master | `/squad:up cmd <room> --master --repo <dir>` | `squad up cmd <room> --master --repo <dir>` |
-| watchable slave | `/squad:up <id> <room> --repo <dir>` | `squad up <id> <room> --repo <dir>` |
-| headless worker | `/squad:up <id> <room> --headless --repo <dir>` | `squad up <id> <room> --headless --repo <dir>` |
-| order a room | `/squad:msg send <room> "…"` | `squad msg send <room> "…"` |
-| read replies | `/squad:msg read <room>` · `/squad:collect` | `squad msg read <room>` |
-| inspect | `/squad:room ls` · `get <room>` · `/squad:member ls <room>` | `squad room ls` · `get <room>` · `squad member ls <room>` |
-| re-master | `/squad:room set <room> <id>` | `squad room set <room> <id>` |
-| stop / remove | `/squad:down <id> [<room>] [--rm]` | `squad down <id> [<room>] [--rm]` |
-| delete room | `/squad:room rm <room>` | `squad room rm <room>` |
-
 ```bash
-# setup (shell): start the tmux session + your cockpit
-tmux new -s squad ; export SQUAD_AGENT_ID=main-ct ; claude -r main-ct
-# tmux keys (not squad commands): Ctrl-b w switch · Ctrl-b d detach · tmux kill-session -t squad
+# setup (once)
+squad mcp install ; squad shell-init >> ~/.bashrc ; exec bash
+# per member (each in a tmux window)
+sq cmd   →  /squad:join whirick --master      # master
+sq w1    →  /squad:join whirick               # slave
+# drive / inspect
+squad msg send whirick "..."   ;  squad msg read whirick
+squad room ls · get whirick · set whirick <id> · rm whirick
+squad member ls whirick · rm <id> whirick
 ```
 
-> Brief two-mode overview (with/without tmux): see `docs/usage.md`.
+> Brief two-mode overview: `docs/usage.md`. One-time workers → use a native Claude Code subagent, not squad.

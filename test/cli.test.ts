@@ -5,7 +5,7 @@ import { Sse } from "../src/sse.ts";
 import { buildApp } from "../src/http.ts";
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync, lstatSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { main, agentClaudeJson, attachScript, ensureAgentConfig, ensureSession, type UpReq, type DownReq } from "../cli/squad.ts";
+import { main, agentClaudeJson, attachScript, ensureAgentConfig, ensureSession, installAccountMcp, uninstallAccountMcp, type UpReq, type DownReq } from "../cli/squad.ts";
 
 function harness() {
   const db = freshDb();
@@ -177,6 +177,26 @@ test("ensureSession: blank/corrupt session file → fresh --session-id, never ar
   expect(r.flag.startsWith("--session-id ")).toBe(true);
   expect(r.sid.length).toBeGreaterThan(0);
   expect(r.flag).not.toBe("--resume ");
+  rmSync(root, { recursive: true, force: true });
+});
+
+test("installAccountMcp: idempotent RMW of ~/.claude.json with the ${SQUAD_AGENT_ID} header; uninstall removes it", () => {
+  const root = mkdtempSync(`${tmpdir()}/squad-mcp-`);
+  // fresh (no file) → creates it
+  installAccountMcp("http://127.0.0.1:4319", root);
+  let j = JSON.parse(readFileSync(`${root}/.claude.json`, "utf8"));
+  expect(j.mcpServers.squad).toEqual({ type: "sse", url: "http://127.0.0.1:4319/mcp/sse", headers: { "X-Squad-Agent": "${SQUAD_AGENT_ID}" } });
+  // preserves other keys + idempotent
+  writeFileSync(`${root}/.claude.json`, JSON.stringify({ theme: "dark", mcpServers: { other: { type: "stdio" } } }));
+  installAccountMcp("http://127.0.0.1:4319", root);
+  j = JSON.parse(readFileSync(`${root}/.claude.json`, "utf8"));
+  expect(j.theme).toBe("dark");
+  expect(j.mcpServers.other).toEqual({ type: "stdio" });
+  expect(j.mcpServers.squad.type).toBe("sse");
+  uninstallAccountMcp(root);
+  j = JSON.parse(readFileSync(`${root}/.claude.json`, "utf8"));
+  expect(j.mcpServers.squad).toBeUndefined();
+  expect(j.mcpServers.other).toEqual({ type: "stdio" });   // untouched
   rmSync(root, { recursive: true, force: true });
 });
 

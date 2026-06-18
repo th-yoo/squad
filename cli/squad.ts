@@ -114,6 +114,30 @@ export function attachScript(r: AttachReq, mcpCfg: string, configDir: string | n
     `exec claude -n "${r.as}" ${sf}--strict-mcp-config --mcp-config "${mcpCfg}" --allowedTools "${tools}"\n`;
 }
 
+// Account-wide squad MCP entry for ~/.claude.json. The header is the LITERAL `${SQUAD_AGENT_ID}` —
+// claude expands it per session from the env (so each session is its own agent; an unset var → empty
+// header → the daemon serves it as an anonymous, inert connection). Same SSE shape squad already uses.
+export function accountMcpEntry(serverUrl: string) {
+  return { type: "sse", url: `${serverUrl}/mcp/sse`, headers: { "X-Squad-Agent": "${SQUAD_AGENT_ID}" } };
+}
+// Idempotent read-modify-write of ~/.claude.json's mcpServers.squad. Returns the path written.
+export function installAccountMcp(serverUrl: string, userHome = homedir()): string {
+  const path = `${userHome}/.claude.json`;
+  const j = existsSync(path) ? JSON.parse(readFileSync(path, "utf8")) : {};
+  j.mcpServers = j.mcpServers ?? {};
+  j.mcpServers.squad = accountMcpEntry(serverUrl);
+  writeFileSync(path, JSON.stringify(j, null, 2));
+  return path;
+}
+export function uninstallAccountMcp(userHome = homedir()): string {
+  const path = `${userHome}/.claude.json`;
+  if (existsSync(path)) {
+    const j = JSON.parse(readFileSync(path, "utf8"));
+    if (j.mcpServers) { delete j.mcpServers.squad; writeFileSync(path, JSON.stringify(j, null, 2)); }
+  }
+  return path;
+}
+
 export async function main(
   argv: string[], env: CliEnv,
   fetchImpl: FetchLike = (r) => fetch(r),
@@ -217,6 +241,23 @@ export async function main(
     if (rm && room) await call("DELETE", `/groups/${room}/members/${id}`);   // best-effort membership removal
     await downImpl({ as: id, rm });
     return { code: 0, out: `down ${id}${rm ? " (removed)" : ""}` };
+  }
+
+  if (noun === "mcp") {
+    // Account-wide squad MCP in ~/.claude.json so every claude session has the squad tools; identity
+    // is each session's $SQUAD_AGENT_ID (set by the `sq` shell function). One-time setup.
+    if (verb === "install") return { code: 0, out: `installed account-wide squad MCP → ${installAccountMcp(base)} (sessions identify via $SQUAD_AGENT_ID)` };
+    if (verb === "uninstall") return { code: 0, out: `removed squad from ${uninstallAccountMcp()}` };
+    return { code: 1, out: "usage: squad mcp <install|uninstall>" };
+  }
+
+  if (noun === "shell-init") {
+    // Print the `sq` function: `sq <name>` opens a named squad session (name → $SQUAD_AGENT_ID + -n).
+    return { code: 0, out:
+      `# squad: add to ~/.bashrc — then \`sq <name>\` opens a named squad session\n` +
+      `#   sq p1-ct            # fresh session named p1-ct, squad id = p1-ct\n` +
+      `#   sq p1-ct -r p1-ct   # + pick a prior context from claude's picker\n` +
+      `sq() { SQUAD_AGENT_ID="$1" claude -n "$1" "\${@:2}"; }` };
   }
 
   if (noun === "status") return dump(await call("GET", "/health"));
