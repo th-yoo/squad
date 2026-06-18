@@ -4,16 +4,17 @@ import { homedir } from "node:os";
 import { mkdirSync, writeFileSync, readFileSync, rmSync, renameSync, symlinkSync, existsSync } from "node:fs";
 
 type FetchLike = (req: Request) => Promise<Response>;
-export interface SpawnReq { repo: string; group: string; as: string; }
-type SpawnLike = (r: SpawnReq) => void;
 export interface AttachReq { as: string; group: string; cwd: string; serverUrl: string; brief: string; }
-type AttachLike = (r: AttachReq) => void | Promise<void>;
+export interface UpReq extends AttachReq { master: boolean; headless: boolean; fresh: boolean; }
+type UpLike = (r: UpReq) => void | Promise<void>;
+export interface DownReq { as: string; rm: boolean; }
+type DownLike = (r: DownReq) => void | Promise<void>;
 interface CliEnv { SQUAD_SERVER_URL?: string; SQUAD_AGENT_ID?: string; }
 export interface CliResult { code: number; out: string }
 
 function parseFlags(argv: string[]): { positional: string[]; flags: Record<string, string>; bools: Set<string> } {
   const positional: string[] = []; const flags: Record<string, string> = {}; const bools = new Set<string>();
-  const BOOL = new Set(["master", "autospawn", "live"]);
+  const BOOL = new Set(["master", "autospawn", "live", "headless", "fresh", "rm"]);
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i]!;
     if (a.startsWith("--")) { const k = a.slice(2); if (BOOL.has(k)) bools.add(k); else flags[k] = argv[++i] ?? ""; }
@@ -22,16 +23,17 @@ function parseFlags(argv: string[]): { positional: string[]; flags: Record<strin
   return { positional, flags, bools };
 }
 
+// Brief for a headless one-shot worker (`up --headless`): drives the CLI flow with `-p`.
 const briefText = (as: string, group: string) =>
   `You are Squad agent "${as}" in group "${group}".\n` +
-  `1. Run: squad register --as ${as} --group ${group}\n` +
-  `2. Run: squad inbox   (see unread)\n` +
-  `3. For each group with unread: squad read --group ${group}   (reads AND advances your cursor)\n` +
-  `4. Do the work, then: squad send --group ${group} --text "..."   (reply / report)\n` +
-  `Always call squad read for any group you act on. If you command your own sub-group, ` +
-  `refine the order and squad send it into that sub-group.`;
+  `1. Run: squad member add ${as} ${group}\n` +
+  `2. Run: squad msg inbox   (see unread)\n` +
+  `3. For each group with unread: squad msg read ${group}   (reads AND advances your cursor)\n` +
+  `4. Do the work, then: squad msg send ${group} "..."   (reply / report)\n` +
+  `Always read any group you act on. If you command your own sub-group, refine the order and ` +
+  `squad msg send it into that sub-group.`;
 
-// Brief for a LIVE member (attach): connects over SSE-MCP and loops next_message — not the headless CLI flow.
+// Brief for a LIVE slave (tmux `up`): connects over SSE-MCP and loops next_message.
 const briefLive = (as: string, group: string) =>
   `You are Squad live agent "${as}" in group "${group}". Use your squad MCP tools (not the CLI).\n` +
   `1. Call the join tool with group "${group}".\n` +
@@ -40,9 +42,8 @@ const briefLive = (as: string, group: string) =>
   `4. Call next_message again to await the next order. Loop. If you command a sub-group, refine the ` +
   `order and send it into that sub-group, then report up.`;
 
-// Brief for a LIVE MASTER (attach --master): already owns the room (registered master-side by the
-// CLI), so it just dispatches orders to its slaves and loops next_message to collect their replies.
-// Operator-driven — you watch and steer it in its tmux window.
+// Brief for a LIVE MASTER (tmux `up --master`): already owns the room (seated by the CLI), so it
+// just dispatches orders and loops next_message to collect replies. Operator-driven from its window.
 const briefMaster = (as: string, group: string) =>
   `You are the MASTER of Squad room "${group}" (your id "${as}"); the room's other members are your slaves. Use your squad MCP tools (not the CLI).\n` +
   `1. Wait for a goal from your operator (typed in this window).\n` +
@@ -83,20 +84,33 @@ export function ensureAgentConfig(home: { dir: string }, id: string, cwd: string
   } catch { return null; }                                                // best-effort; never block a launch
 }
 
-// All shell expansions double-quoted (cwd/paths may contain spaces).
-export function attachScript(r: AttachReq, mcpCfg: string, configDir: string | null): string {
+// Stable per-agent claude session id, stored OUTSIDE the config dir (the file is the source of
+// truth — the tmux path can't capture claude's stdout). First call (or --fresh) starts a new
+// session; later calls resume it. Headless one-shots pass fresh=true.
+export function ensureSession(home: { dir: string }, id: string, fresh = false): { flag: string; sid: string } {
+  const path = `${home.dir}/sessions/${id}`;
+  if (!fresh && existsSync(path)) { const sid = readFileSync(path, "utf8").trim(); return { flag: `--resume ${sid}`, sid }; }
+  mkdirSync(`${home.dir}/sessions`, { recursive: true });
+  const sid = randomUUID();
+  writeFileSync(path, sid);
+  return { flag: `--session-id ${sid}`, sid };
+}
+
+// All shell expansions double-quoted (cwd/paths may contain spaces). sessionFlag = "--session-id <id>" | "--resume <id>" | "".
+export function attachScript(r: AttachReq, mcpCfg: string, configDir: string | null, sessionFlag = ""): string {
   const tools = "Bash(squad:*),mcp__squad__join,mcp__squad__next_message,mcp__squad__send,mcp__squad__inbox,mcp__squad__groups";
   const lean = configDir ? `export CLAUDE_CONFIG_DIR="${configDir}"\n` : "";  // lean: no plugins/hooks
+  const sf = sessionFlag ? sessionFlag + " " : "";
   return `#!/bin/sh\ncd "${r.cwd}"\n${lean}` +
     `export SQUAD_SERVER_URL="${r.serverUrl}"\nexport SQUAD_AGENT_ID="${r.as}"\n` +
-    `exec claude --strict-mcp-config --mcp-config "${mcpCfg}" --allowedTools "${tools}"\n`;
+    `exec claude ${sf}--strict-mcp-config --mcp-config "${mcpCfg}" --allowedTools "${tools}"\n`;
 }
 
 export async function main(
   argv: string[], env: CliEnv,
   fetchImpl: FetchLike = (r) => fetch(r),
-  spawnImpl: SpawnLike = () => { throw new Error("no launcher"); },
-  attachImpl: AttachLike = () => { throw new Error("no attach driver"); },
+  upImpl: UpLike = () => { throw new Error("no launcher"); },
+  downImpl: DownLike = () => { throw new Error("no down driver"); },
 ): Promise<CliResult> {
   const base = env.SQUAD_SERVER_URL ?? "http://127.0.0.1:4319";
   const me = env.SQUAD_AGENT_ID ?? "";
@@ -107,7 +121,7 @@ export async function main(
       method, headers: { ...(as ? { "X-Squad-Agent": as } : {}), "content-type": "application/json" },
       body: body === undefined ? undefined : JSON.stringify(body),
     }));
-  // call under an explicit identity (attach --master must register the *target* id, not the caller).
+  // call under an explicit identity (seat the *target* id, not the caller).
   const callAs = (ident: string, method: string, path: string, body?: unknown): Promise<Response> =>
     fetchImpl(new Request(base + path, {
       method, headers: { "X-Squad-Agent": ident, "content-type": "application/json" },
@@ -115,60 +129,89 @@ export async function main(
     }));
   const dump = async (r: Response): Promise<CliResult> => ({ code: r.ok ? 0 : 1, out: (await r.text()).trim() });
 
-  const cmd = argv[0];
+  const noun = positional[0]; const verb = positional[1];
+  const cwd = flags.repo ?? process.cwd();   // --repo defaults to $PWD
 
-  if (cmd === "register") {
-    // --live: a Pattern-1 live member that connects over MCP. autoSpawn=false so the daemon
-    // never spawns a headless duplicate for it (offline → escalate via spawn_headless instead).
-    const card = { id: as, name: as, spawn: { mode: "resumable", cwd: flags.cwd ?? process.cwd() }, autoSpawn: bools.has("master") || bools.has("live") ? false : true };
-    const a = await call("POST", "/agents", card);
-    if (!a.ok) return dump(a);
-    if (flags.group) await call("POST", "/groups", { name: flags.group, master: bools.has("master") });
-    return { code: 0, out: `registered ${as}${flags.group ? ` in ${flags.group}` : ""}` };
-  }
-  if (cmd === "groups") return dump(await call("GET", "/groups"));
-  if (cmd === "status") return dump(await call("GET", "/health"));
-  if (cmd === "send") return dump(await call("POST", `/groups/${flags.group}/messages`, { id: flags.id ?? randomUUID(), text: flags.text, inReplyTo: flags.reply ?? null }));
-  if (cmd === "inbox") return dump(await call("GET", "/inbox"));
-  if (cmd === "read") {
-    const inbox = await (await call("GET", "/inbox")).json() as any[];
-    const e = inbox.find((x) => x.group === flags.group);
-    if (!e) {
-      const probe = await call("GET", `/groups/${flags.group}/messages?since=0`);
-      if (!probe.ok) return { code: 1, out: (await probe.text()).trim() };
-      return { code: 0, out: "[]" };
+  // Seat <id> as a member (master:true → owner) of <room>, create-or-join. Returns an error result or null.
+  const seat = async (id: string, room: string, master: boolean, autoSpawn: boolean): Promise<CliResult | null> => {
+    const reg = await callAs(id, "POST", "/agents", { id, name: id, spawn: { mode: "resumable", cwd }, autoSpawn });
+    if (!reg.ok) return dump(reg);
+    const g = await callAs(id, "POST", "/groups", { name: room, master });
+    return g.ok ? null : dump(g);
+  };
+
+  if (noun === "room") {
+    const room = positional[2];
+    if (verb === "create") {
+      if (!room) return { code: 1, out: "usage: squad room create <room> [--as <master-id>]" };
+      if (!as) return { code: 1, out: "room create: set --as <id> or SQUAD_AGENT_ID (the master)" };
+      const e = await seat(as, room, true, false);
+      return e ?? { code: 0, out: `room ${room} (master ${as})` };
     }
-    const all = await (await call("GET", `/groups/${flags.group}/messages?since=${e.cursor}`)).text();
-    await call("POST", "/cursors", { group: flags.group, lastSeq: e.latestSeq });
-    return { code: 0, out: all.trim() };
+    if (verb === "ls") return dump(await call("GET", "/groups"));
+    if (verb === "get") { if (!room) return { code: 1, out: "usage: squad room get <room>" }; return dump(await call("GET", `/groups/${room}`)); }
+    if (verb === "set") { const nm = positional[3]; if (!room || !nm) return { code: 1, out: "usage: squad room set <room> <new-master-id>" }; return dump(await call("POST", `/groups/${room}/master`, { master: nm })); }
+    if (verb === "rm") { if (!room) return { code: 1, out: "usage: squad room rm <room>" }; return dump(await call("DELETE", `/groups/${room}`)); }
+    return { code: 1, out: `unknown: squad room ${verb ?? ""}` };
   }
-  if (cmd === "spawn") {
-    // Do NOT pre-join the group here — that would seat the launcher's identity into it.
-    // The launched agent self-registers + joins on startup (via its brief / wake prompt).
-    spawnImpl({ repo: flags.repo!, group: flags.group!, as: flags.as! });
-    return { code: 0, out: `spawning ${flags.as} in ${flags.repo} → group ${flags.group}` };
-  }
-  if (cmd === "attach") {
-    // Launch a *watchable* live member: claude in a tmux window, bound to the SSE MCP as <id>,
-    // auto-driven to loop next_message. Same SSE duplex; tmux is just the visible skin.
-    // --master: seat <id> as the room's master and inject the master brief instead of the slave brief.
-    const id = positional[1]; const room = positional[2];
-    if (!id || !room) return { code: 1, out: "usage: squad attach <id> <room> [--master] [--cwd <dir>]" };
-    const isMaster = bools.has("master");
-    const cwd = flags.cwd ?? process.cwd();
-    if (isMaster) {
-      // Own the room before the agent connects (setMaster is order-independent → also claims a room a
-      // slave already created). The master agent then just dispatches + loops next_message.
-      const reg = await callAs(id, "POST", "/agents", { id, name: id, spawn: { mode: "resumable", cwd }, autoSpawn: false });
-      if (!reg.ok) return dump(reg);
-      await callAs(id, "POST", "/groups", { name: room, master: true });
+
+  if (noun === "member") {
+    if (verb === "add") {
+      const id = positional[2], room = positional[3];
+      if (!id || !room) return { code: 1, out: "usage: squad member add <id> <room> [--master] [--live]" };
+      const e = await seat(id, room, bools.has("master"), !(bools.has("master") || bools.has("live")));
+      return e ?? { code: 0, out: `${id} added to ${room}${bools.has("master") ? " (master)" : ""}` };
     }
-    await attachImpl({ as: id, group: room, cwd, serverUrl: base, brief: isMaster ? briefMaster(id, room) : briefLive(id, room) });
-    return { code: 0, out: `attaching ${id} → room ${room}${isMaster ? " (master)" : ""} in tmux window "${id}" (watch: tmux attach -t squad)` };
+    if (verb === "ls") { const room = positional[2]; if (!room) return { code: 1, out: "usage: squad member ls <room>" }; return dump(await call("GET", `/groups/${room}/members`)); }
+    if (verb === "rename") { const id = positional[2], to = positional[3]; if (!id || !to) return { code: 1, out: "usage: squad member rename <id> <new>" }; return dump(await callAs(id, "POST", "/rename", { to })); }
+    if (verb === "rm") { const id = positional[2], room = positional[3]; if (!id || !room) return { code: 1, out: "usage: squad member rm <id> <room>" }; return dump(await call("DELETE", `/groups/${room}/members/${id}`)); }
+    return { code: 1, out: `unknown: squad member ${verb ?? ""}` };
   }
-  if (cmd === "brief") return { code: 0, out: briefText(flags.as ?? as, flags.group!) };
-  // rename the caller's id everywhere (id is set by --as / SQUAD_AGENT_ID, like /rename names a session)
-  if (cmd === "rename") return dump(await call("POST", "/rename", { to: flags.to }));
+
+  if (noun === "msg") {
+    const room = positional[2];
+    if (verb === "send") {
+      if (!room) return { code: 1, out: "usage: squad msg send <room> <text...>" };
+      return dump(await call("POST", `/groups/${room}/messages`, { id: flags.id ?? randomUUID(), text: positional.slice(3).join(" "), inReplyTo: flags.reply ?? null }));
+    }
+    if (verb === "read") {
+      if (!room) return { code: 1, out: "usage: squad msg read <room>" };
+      const inbox = await (await call("GET", "/inbox")).json() as any[];
+      const e = inbox.find((x) => x.group === room);
+      if (!e) {
+        const probe = await call("GET", `/groups/${room}/messages?since=0`);
+        if (!probe.ok) return { code: 1, out: (await probe.text()).trim() };
+        return { code: 0, out: "[]" };
+      }
+      const all = await (await call("GET", `/groups/${room}/messages?since=${e.cursor}`)).text();
+      await call("POST", "/cursors", { group: room, lastSeq: e.latestSeq });
+      return { code: 0, out: all.trim() };
+    }
+    if (verb === "inbox") return dump(await call("GET", "/inbox"));
+    return { code: 1, out: `unknown: squad msg ${verb ?? ""}` };
+  }
+
+  if (noun === "up") {
+    const id = positional[1], room = positional[2];
+    if (!id || !room) return { code: 1, out: "usage: squad up <id> <room> [--master] [--repo <dir>] [--headless] [--fresh]" };
+    const master = bools.has("master"), headless = bools.has("headless");
+    const e = await seat(id, room, master, false);   // launched explicitly → autoSpawn:false
+    if (e) return e;
+    const brief = headless ? briefText(id, room) : (master ? briefMaster(id, room) : briefLive(id, room));
+    await upImpl({ as: id, group: room, cwd, serverUrl: base, brief, master, headless, fresh: bools.has("fresh") });
+    return { code: 0, out: `up ${id} → ${room}${master ? " (master)" : ""}${headless ? " (headless)" : ` in tmux window "${id}" (watch: tmux attach -t squad)`}` };
+  }
+
+  if (noun === "down") {
+    const id = positional[1];
+    if (!id) return { code: 1, out: "usage: squad down <id> [<room>] [--rm]" };
+    const room = positional[2]; const rm = bools.has("rm");
+    if (rm && room) await call("DELETE", `/groups/${room}/members/${id}`);   // best-effort membership removal
+    await downImpl({ as: id, rm });
+    return { code: 0, out: `down ${id}${rm ? " (removed)" : ""}` };
+  }
+
+  if (noun === "status") return dump(await call("GET", "/health"));
 
   return { code: 1, out: `unknown command: ${argv.join(" ")}` };
 }
@@ -193,20 +236,22 @@ if (import.meta.main) {
       },
       waitMs: 5000, sleep: (ms) => new Promise((r) => setTimeout(r, ms)),
     });
-    const launcher = (r: SpawnReq) => {
-      const prompt = briefText(r.as, r.group);
-      const cfg = ensureAgentConfig(home, r.as, r.repo);
-      Bun.spawn(["claude", "--output-format", "json", "--session-id", randomUUID(), "--allowedTools", "Bash(squad:*)", "-p", prompt],
-        { cwd: r.repo, env: { ...process.env, ...(cfg ? { CLAUDE_CONFIG_DIR: cfg } : {}), SQUAD_SERVER_URL: baseUrl, SQUAD_AGENT_ID: r.as }, stdout: "ignore", stderr: "ignore" }).unref();
-    };
-    // Watchable live member: claude in a tmux window on the SSE MCP, auto-driven to join + loop next_message.
-    const attach = async (r: AttachReq) => {
-      mkdirSync(`${home.dir}/attach`, { recursive: true });
+    // Unified launcher: lean claude as <id>. Default = watchable tmux window (resumable via ensureSession);
+    // --headless = one-shot `-p` worker (fresh session). Same lean CLAUDE_CONFIG_DIR for both.
+    const up = async (r: UpReq) => {
       const cfg = ensureAgentConfig(home, r.as, r.cwd);
+      if (r.headless) {
+        const { flag } = ensureSession(home, r.as, true);   // one-shot → always fresh
+        Bun.spawn(["claude", ...flag.split(" "), "--output-format", "json", "--allowedTools", "Bash(squad:*)", "-p", r.brief],
+          { cwd: r.cwd, env: { ...process.env, ...(cfg ? { CLAUDE_CONFIG_DIR: cfg } : {}), SQUAD_SERVER_URL: r.serverUrl, SQUAD_AGENT_ID: r.as }, stdout: "ignore", stderr: "ignore" }).unref();
+        return;
+      }
+      const { flag } = ensureSession(home, r.as, r.fresh);
+      mkdirSync(`${home.dir}/attach`, { recursive: true });
       const mcpCfg = `${home.dir}/attach/${r.as}.mcp.json`;
       writeFileSync(mcpCfg, JSON.stringify({ mcpServers: { squad: { type: "sse", url: `${r.serverUrl}/mcp/sse`, headers: { "X-Squad-Agent": r.as } } } }));
       const script = `${home.dir}/attach/${r.as}.sh`;
-      writeFileSync(script, attachScript(r, mcpCfg, cfg));
+      writeFileSync(script, attachScript(r, mcpCfg, cfg, flag));
       const T = (a: string[]) => Bun.spawnSync(["tmux", ...a]);
       const has = T(["has-session", "-t", "squad"]).exitCode === 0;
       const mk = has ? ["new-window", "-t", "squad", "-n", r.as] : ["new-session", "-d", "-s", "squad", "-n", r.as];
@@ -219,11 +264,19 @@ if (import.meta.main) {
         if (/auto mode on|for shortcuts/.test(s)) break;
         await sleep(500);
       }
-      T(["send-keys", "-t", pane, "-l", r.brief]);            // inject the live-member brief
+      T(["send-keys", "-t", pane, "-l", r.brief]);            // inject the role brief
       await sleep(400);
       T(["send-keys", "-t", pane, "Enter"]);
     };
-    const res = await main(argv, { ...process.env, SQUAD_SERVER_URL: baseUrl }, (req) => fetch(req), launcher, attach);
+    // Stop an agent's tmux window; --rm also purges its lean config + saved session.
+    const down = (r: DownReq) => {
+      Bun.spawnSync(["tmux", "kill-window", "-t", `squad:${r.as}`]);
+      if (r.rm) {
+        try { rmSync(`${home.dir}/agent-config/${r.as}`, { recursive: true, force: true }); } catch {}
+        try { rmSync(`${home.dir}/sessions/${r.as}`, { force: true }); } catch {}
+      }
+    };
+    const res = await main(argv, { ...process.env, SQUAD_SERVER_URL: baseUrl }, (req) => fetch(req), up, down);
     process.stdout.write(res.out + "\n");
     process.exit(res.code);
   }
