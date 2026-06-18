@@ -57,6 +57,18 @@ export function addMember(db: Database, channelId: string, agentId: string, back
   setDelivered(db, channelId, id, start);
 }
 
+// Remove a member and cascade its channel-scoped rows (no FK declarations → manual). If the member
+// was the room's master, demote the room to masterless via a direct UPDATE (setMaster can't take null).
+export function removeMember(db: Database, channelId: string, agentId: string): void {
+  const id = normalizeId(agentId);
+  db.transaction(() => {
+    db.run("DELETE FROM memberships WHERE channel_id=? AND agent_id=?", [channelId, id]);
+    db.run("DELETE FROM cursors WHERE channel_id=? AND agent_id=?", [channelId, id]);
+    db.run("DELETE FROM delivered WHERE channel_id=? AND agent_id=?", [channelId, id]);
+    db.run("UPDATE channels SET master_id=NULL WHERE id=? AND master_id=?", [channelId, id]);
+  })();
+}
+
 export function isMember(db: Database, channelId: string, agentId: string): boolean {
   return !!db.query<{ x: number }, [string, string]>(
     "SELECT 1 x FROM memberships WHERE channel_id=? AND agent_id=?").get(channelId, agentId);

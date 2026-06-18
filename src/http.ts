@@ -92,6 +92,49 @@ export function buildApp(deps: AppDeps): (req: Request) => Promise<Response> {
       return json(msg.getSince(db, channelId, Number(url.searchParams.get("since") ?? "0")));
     }
 
+    // member ls — a room's members (with autoSpawn/spawnDisabled). "" excludes nobody.
+    const membersMatch = /^\/groups\/([^/]+)\/members$/.exec(path);
+    if (method === "GET" && membersMatch) {
+      const channelId = groups.resolveGroupId(db, membersMatch[1]!);
+      if (!channelId) return err(404, "no such group");
+      return json(ch.recipientInfos(db, channelId, ""));
+    }
+    // room set --master <id>  (the `master` body field is the agent id to seat)
+    const masterMatch = /^\/groups\/([^/]+)\/master$/.exec(path);
+    if (method === "POST" && masterMatch) {
+      if (!groups.resolveGroupId(db, masterMatch[1]!)) return err(404, "no such group");
+      const b = z.object({ master: z.string().min(1) }).parse(await body());
+      groups.setMaster(db, masterMatch[1]!, b.master);
+      return json(groups.getGroup(db, masterMatch[1]!));
+    }
+    // member rm — open to any member of the room (self-leave included)
+    const memberRmMatch = /^\/groups\/([^/]+)\/members\/([^/]+)$/.exec(path);
+    if (method === "DELETE" && memberRmMatch) {
+      const channelId = groups.resolveGroupId(db, memberRmMatch[1]!);
+      if (!channelId) return err(404, "no such group");
+      if (!ch.isMember(db, channelId, me)) return err(403, "not a member");
+      const target = normalizeId(memberRmMatch[2]!);
+      ch.removeMember(db, channelId, target);
+      orchestrator.forget(target);
+      return json({ ok: true, removed: target, group: memberRmMatch[1]! });
+    }
+    // room get — name, master, member infos, message count
+    const roomMatch = /^\/groups\/([^/]+)$/.exec(path);
+    if (method === "GET" && roomMatch) {
+      const g = groups.getGroup(db, roomMatch[1]!);
+      if (!g) return err(404, "no such group");
+      return json({ name: g.name, masterId: g.masterId, members: ch.recipients(db, g.channelId), messageCount: ch.maxSeq(db, g.channelId) });
+    }
+    // room rm — open to any member; cascades, then forgets each removed member
+    if (method === "DELETE" && roomMatch) {
+      const channelId = groups.resolveGroupId(db, roomMatch[1]!);
+      if (!channelId) return err(404, "no such group");
+      if (!ch.isMember(db, channelId, me)) return err(403, "not a member");
+      const members = groups.deleteGroup(db, roomMatch[1]!);
+      for (const m of members) orchestrator.forget(m);
+      return json({ ok: true, deleted: roomMatch[1]!, members });
+    }
+
     if (method === "GET" && path === "/inbox") return json(inbox(db, me, cfg.inboxPeek));
 
     if (method === "POST" && path === "/cursors") {

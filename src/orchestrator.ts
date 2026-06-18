@@ -82,6 +82,15 @@ export class Orchestrator {
     const t = this.fallbacks.get(agentId);
     if (t !== undefined) { this.clock.clearTimer(t); this.fallbacks.delete(agentId); }
   }
+  /** Drop all in-memory tracking for an agent (on member/room removal). `running` is intentionally
+   *  left — an in-flight spawn finishes harmlessly (spawnable() is false once memberships are gone). */
+  forget(agentId: string): void {
+    const i = this.queue.indexOf(agentId);
+    if (i >= 0) this.queue.splice(i, 1);
+    const t = this.fallbacks.get(agentId);
+    if (t !== undefined) { this.clock.clearTimer(t); this.fallbacks.delete(agentId); }
+    this.retries.delete(agentId);
+  }
   idle(): Promise<void> {
     if (this.running.size === 0 && this.queue.length === 0) return Promise.resolve();
     return new Promise((res) => this.idleWaiters.push(res));
