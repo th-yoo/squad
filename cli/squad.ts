@@ -1,5 +1,7 @@
 #!/usr/bin/env bun
 import { randomUUID } from "node:crypto";
+import { homedir } from "node:os";
+import { mkdirSync, writeFileSync, readFileSync, rmSync, renameSync, symlinkSync, existsSync } from "node:fs";
 
 type FetchLike = (req: Request) => Promise<Response>;
 export interface SpawnReq { repo: string; group: string; as: string; }
@@ -37,6 +39,48 @@ const briefLive = (as: string, group: string) =>
   `3. Do exactly what the order says, then call send with group "${group}" and text = your result.\n` +
   `4. Call next_message again to await the next order. Loop. If you command a sub-group, refine the ` +
   `order and send it into that sub-group, then report up.`;
+
+// Lean CLAUDE_CONFIG_DIR for squad agents: shares the user's OAuth but loads NO plugins/
+// hooks, so always-on agents never inherit a heavy per-turn hook (e.g. a memory plugin's
+// Stop summarize) that slows every turn. Plugin-agnostic (enabledPlugins:{}).
+export function agentClaudeJson(userClaudeJson: any, cwd: string) {
+  return {
+    oauthAccount: userClaudeJson.oauthAccount,        // required for OAuth recognition
+    hasCompletedOnboarding: true,
+    theme: userClaudeJson.theme ?? "dark",
+    projects: { [cwd]: { hasTrustDialogAccepted: true, hasCompletedProjectOnboarding: true } },
+  };                                                  // enabledPlugins deliberately NOT carried over
+}
+
+// Build/refresh ~/.squad/agent-config/<id>; return its path, or null if prerequisites are
+// missing (→ caller falls back to the current full-config launch rather than break auth).
+export function ensureAgentConfig(home: { dir: string }, id: string, cwd: string,
+                                  userHome = homedir()): string | null {
+  try {
+    const cred = `${userHome}/.claude/.credentials.json`;
+    const userJsonPath = `${userHome}/.claude.json`;
+    if (!existsSync(cred) || !existsSync(userJsonPath)) return null;       // no OAuth to share → bail
+    const userJson = JSON.parse(readFileSync(userJsonPath, "utf8"));
+    if (!userJson.oauthAccount) return null;
+    const dir = `${home.dir}/agent-config/${id}`;
+    mkdirSync(`${dir}/plugins`, { recursive: true });                     // empty → no plugins
+    const link = `${dir}/.credentials.json`, tmp = `${link}.tmp`;         // atomic re-link: tolerates token
+    try { rmSync(tmp); } catch {}                                         // refresh AND concurrent same-id races
+    symlinkSync(cred, tmp); renameSync(tmp, link);                        // (rename is atomic; no missing-link window)
+    writeFileSync(`${dir}/.claude.json`, JSON.stringify(agentClaudeJson(userJson, cwd), null, 2));
+    writeFileSync(`${dir}/settings.json`, JSON.stringify({ enabledPlugins: {} }, null, 2));
+    return dir;
+  } catch { return null; }                                                // best-effort; never block a launch
+}
+
+// All shell expansions double-quoted (cwd/paths may contain spaces).
+export function attachScript(r: AttachReq, mcpCfg: string, configDir: string | null): string {
+  const tools = "Bash(squad:*),mcp__squad__join,mcp__squad__next_message,mcp__squad__send,mcp__squad__inbox,mcp__squad__groups";
+  const lean = configDir ? `export CLAUDE_CONFIG_DIR="${configDir}"\n` : "";  // lean: no plugins/hooks
+  return `#!/bin/sh\ncd "${r.cwd}"\n${lean}` +
+    `export SQUAD_SERVER_URL="${r.serverUrl}"\nexport SQUAD_AGENT_ID="${r.as}"\n` +
+    `exec claude --strict-mcp-config --mcp-config "${mcpCfg}" --allowedTools "${tools}"\n`;
+}
 
 export async function main(
   argv: string[], env: CliEnv,
@@ -125,18 +169,18 @@ if (import.meta.main) {
     });
     const launcher = (r: SpawnReq) => {
       const prompt = briefText(r.as, r.group);
+      const cfg = ensureAgentConfig(home, r.as, r.repo);
       Bun.spawn(["claude", "--output-format", "json", "--session-id", randomUUID(), "--allowedTools", "Bash(squad:*)", "-p", prompt],
-        { cwd: r.repo, env: { ...process.env, SQUAD_SERVER_URL: baseUrl, SQUAD_AGENT_ID: r.as }, stdout: "ignore", stderr: "ignore" }).unref();
+        { cwd: r.repo, env: { ...process.env, ...(cfg ? { CLAUDE_CONFIG_DIR: cfg } : {}), SQUAD_SERVER_URL: baseUrl, SQUAD_AGENT_ID: r.as }, stdout: "ignore", stderr: "ignore" }).unref();
     };
     // Watchable live member: claude in a tmux window on the SSE MCP, auto-driven to join + loop next_message.
     const attach = async (r: AttachReq) => {
-      const { writeFileSync, mkdirSync } = await import("node:fs");
       mkdirSync(`${home.dir}/attach`, { recursive: true });
+      const cfg = ensureAgentConfig(home, r.as, r.cwd);
       const mcpCfg = `${home.dir}/attach/${r.as}.mcp.json`;
       writeFileSync(mcpCfg, JSON.stringify({ mcpServers: { squad: { type: "sse", url: `${r.serverUrl}/mcp/sse`, headers: { "X-Squad-Agent": r.as } } } }));
-      const tools = "Bash(squad:*),mcp__squad__join,mcp__squad__next_message,mcp__squad__send,mcp__squad__inbox,mcp__squad__groups";
       const script = `${home.dir}/attach/${r.as}.sh`;
-      writeFileSync(script, `#!/bin/sh\ncd ${r.cwd}\nexport SQUAD_SERVER_URL=${r.serverUrl}\nexport SQUAD_AGENT_ID=${r.as}\nexec claude --strict-mcp-config --mcp-config ${mcpCfg} --allowedTools "${tools}"\n`);
+      writeFileSync(script, attachScript(r, mcpCfg, cfg));
       const T = (a: string[]) => Bun.spawnSync(["tmux", ...a]);
       const has = T(["has-session", "-t", "squad"]).exitCode === 0;
       const mk = has ? ["new-window", "-t", "squad", "-n", r.as] : ["new-session", "-d", "-s", "squad", "-n", r.as];

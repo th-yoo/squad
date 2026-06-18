@@ -3,7 +3,9 @@ import { freshDb, FakeSpawnWorker, TestClock } from "./helpers.ts";
 import { Orchestrator } from "../src/orchestrator.ts";
 import { Sse } from "../src/sse.ts";
 import { buildApp } from "../src/http.ts";
-import { main, type SpawnReq, type AttachReq } from "../cli/squad.ts";
+import { mkdtempSync, mkdirSync, writeFileSync, rmSync, lstatSync, readFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { main, agentClaudeJson, attachScript, ensureAgentConfig, type SpawnReq, type AttachReq } from "../cli/squad.ts";
 
 function harness() {
   const db = freshDb();
@@ -114,4 +116,41 @@ test("read --group with member but no unread returns code 0 and empty array", as
   const r = await run(["read", "--group", "team"], "w");
   expect(r.code).toBe(0);
   expect(r.out).toBe("[]");
+});
+
+// ---- lean agent config (no plugins/hooks; shares the user's OAuth) ----
+
+test("agentClaudeJson: carries OAuth, drops plugins, trusts cwd, skips onboarding", () => {
+  const j = agentClaudeJson({ oauthAccount: { accountUuid: "x" }, theme: "light",
+                              enabledPlugins: { "a@b": true } }, "/repos/x");
+  expect(j.oauthAccount).toEqual({ accountUuid: "x" });
+  expect((j as any).enabledPlugins).toBeUndefined();              // heavy plugins not carried over
+  expect(j.hasCompletedOnboarding).toBe(true);
+  expect(j.projects["/repos/x"]!.hasTrustDialogAccepted).toBe(true);
+});
+
+test("attachScript: quotes expansions, exports lean dir, omits it when null", () => {
+  const base = { as: "p1", group: "drill", cwd: "/repos/my proj", serverUrl: "http://x", brief: "b" };
+  const s = attachScript(base, "/cfg/p1.mcp.json", "/h/agent-config/p1");
+  expect(s).toContain('cd "/repos/my proj"');                     // quoted → spaces safe
+  expect(s).toContain('export CLAUDE_CONFIG_DIR="/h/agent-config/p1"');
+  expect(s).toContain('--mcp-config "/cfg/p1.mcp.json"');
+  expect(attachScript(base, "/cfg/p1.mcp.json", null)).not.toContain("CLAUDE_CONFIG_DIR");
+});
+
+test("ensureAgentConfig: builds a lean dir from a fake user home; null when absent", () => {
+  const root = mkdtempSync(`${tmpdir()}/squad-cfg-`);
+  const userHome = `${root}/uh`, home = { dir: `${root}/sq` };
+  expect(ensureAgentConfig(home, "p1", "/repos/x", userHome)).toBeNull();   // no creds yet
+  mkdirSync(`${userHome}/.claude`, { recursive: true });
+  writeFileSync(`${userHome}/.claude/.credentials.json`, "{}");
+  writeFileSync(`${userHome}/.claude.json`, JSON.stringify({ oauthAccount: { accountUuid: "u" }, theme: "dark" }));
+  const dir = ensureAgentConfig(home, "p1", "/repos/x", userHome)!;
+  expect(dir).toBe(`${home.dir}/agent-config/p1`);
+  expect(JSON.parse(readFileSync(`${dir}/settings.json`, "utf8"))).toEqual({ enabledPlugins: {} });
+  const cj = JSON.parse(readFileSync(`${dir}/.claude.json`, "utf8"));
+  expect(cj.oauthAccount).toEqual({ accountUuid: "u" });
+  expect(cj.enabledPlugins).toBeUndefined();
+  expect(lstatSync(`${dir}/.credentials.json`).isSymbolicLink()).toBe(true);
+  rmSync(root, { recursive: true, force: true });
 });
