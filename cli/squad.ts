@@ -40,6 +40,16 @@ const briefLive = (as: string, group: string) =>
   `4. Call next_message again to await the next order. Loop. If you command a sub-group, refine the ` +
   `order and send it into that sub-group, then report up.`;
 
+// Brief for a LIVE MASTER (attach --master): already owns the room (registered master-side by the
+// CLI), so it just dispatches orders to its slaves and loops next_message to collect their replies.
+// Operator-driven — you watch and steer it in its tmux window.
+const briefMaster = (as: string, group: string) =>
+  `You are the MASTER of Squad room "${group}" (your id "${as}"); the room's other members are your slaves. Use your squad MCP tools (not the CLI).\n` +
+  `1. Wait for a goal from your operator (typed in this window).\n` +
+  `2. Turn it into concrete orders and, for each, call send with group "${group}" and text = the order.\n` +
+  `3. Call next_message to receive a slave reply (it blocks until one arrives). Repeat until you have the replies you need; ignore echoes of orders you sent.\n` +
+  `4. Aggregate the results, report them back here to your operator, then await the next goal. Loop.`;
+
 // Lean CLAUDE_CONFIG_DIR for squad agents: shares the user's OAuth but loads NO plugins/
 // hooks, so always-on agents never inherit a heavy per-turn hook (e.g. a memory plugin's
 // Stop summarize) that slows every turn. Plugin-agnostic (enabledPlugins:{}).
@@ -97,6 +107,12 @@ export async function main(
       method, headers: { ...(as ? { "X-Squad-Agent": as } : {}), "content-type": "application/json" },
       body: body === undefined ? undefined : JSON.stringify(body),
     }));
+  // call under an explicit identity (attach --master must register the *target* id, not the caller).
+  const callAs = (ident: string, method: string, path: string, body?: unknown): Promise<Response> =>
+    fetchImpl(new Request(base + path, {
+      method, headers: { "X-Squad-Agent": ident, "content-type": "application/json" },
+      body: body === undefined ? undefined : JSON.stringify(body),
+    }));
   const dump = async (r: Response): Promise<CliResult> => ({ code: r.ok ? 0 : 1, out: (await r.text()).trim() });
 
   const cmd = argv[0];
@@ -134,11 +150,21 @@ export async function main(
   }
   if (cmd === "attach") {
     // Launch a *watchable* live member: claude in a tmux window, bound to the SSE MCP as <id>,
-    // auto-driven to join <room> and loop next_message. Same SSE duplex; tmux is just the visible skin.
+    // auto-driven to loop next_message. Same SSE duplex; tmux is just the visible skin.
+    // --master: seat <id> as the room's master and inject the master brief instead of the slave brief.
     const id = positional[1]; const room = positional[2];
-    if (!id || !room) return { code: 1, out: "usage: squad attach <id> <room> [--cwd <dir>]" };
-    await attachImpl({ as: id, group: room, cwd: flags.cwd ?? process.cwd(), serverUrl: base, brief: briefLive(id, room) });
-    return { code: 0, out: `attaching ${id} → room ${room} in tmux window "${id}" (watch: tmux attach -t squad)` };
+    if (!id || !room) return { code: 1, out: "usage: squad attach <id> <room> [--master] [--cwd <dir>]" };
+    const isMaster = bools.has("master");
+    const cwd = flags.cwd ?? process.cwd();
+    if (isMaster) {
+      // Own the room before the agent connects (setMaster is order-independent → also claims a room a
+      // slave already created). The master agent then just dispatches + loops next_message.
+      const reg = await callAs(id, "POST", "/agents", { id, name: id, spawn: { mode: "resumable", cwd }, autoSpawn: false });
+      if (!reg.ok) return dump(reg);
+      await callAs(id, "POST", "/groups", { name: room, master: true });
+    }
+    await attachImpl({ as: id, group: room, cwd, serverUrl: base, brief: isMaster ? briefMaster(id, room) : briefLive(id, room) });
+    return { code: 0, out: `attaching ${id} → room ${room}${isMaster ? " (master)" : ""} in tmux window "${id}" (watch: tmux attach -t squad)` };
   }
   if (cmd === "brief") return { code: 0, out: briefText(flags.as ?? as, flags.group!) };
   // rename the caller's id everywhere (id is set by --as / SQUAD_AGENT_ID, like /rename names a session)
