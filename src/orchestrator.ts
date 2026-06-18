@@ -25,10 +25,10 @@ class SkipSpawn extends Error {}
 
 export function defaultWakePrompt(agentId: string): string {
   return `You are Squad agent ${agentId}. New activity arrived in your groups. ` +
-    `Run \`squad inbox\` to see unread (it lists each group by name). For each group with unread, run ` +
-    `\`squad read --group <name>\` (reads AND advances your cursor), do the work, then ` +
-    `\`squad send --group <name> --text "..."\` to reply/report. If you command a sub-group, refine ` +
-    `the order and \`squad send --group <your-subgroup> --text "..."\` to forward it down.`;
+    `Run \`squad msg inbox\` to see unread (it lists each group by name). For each group with unread, run ` +
+    `\`squad msg read <name>\` (reads AND advances your cursor), do the work, then ` +
+    `\`squad msg send <name> "..."\` to reply/report. If you command a sub-group, refine the order ` +
+    `and \`squad msg send <your-subgroup> "..."\` to forward it down.`;
 }
 
 export class Orchestrator {
