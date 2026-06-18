@@ -44,12 +44,6 @@ function migrate(db: Database): void {
       channel_id TEXT, agent_id TEXT, last_seq INTEGER NOT NULL DEFAULT 0,
       PRIMARY KEY (channel_id, agent_id)
     );
-    CREATE TABLE IF NOT EXISTS spawn_runs (
-      id TEXT PRIMARY KEY, agent_id TEXT, pid INTEGER, wake_set_json TEXT,
-      started_at INTEGER, ended_at INTEGER, exit_code INTEGER, status TEXT, error TEXT
-    );
-    CREATE INDEX IF NOT EXISTS sr_agent ON spawn_runs (agent_id, status);
-    CREATE UNIQUE INDEX IF NOT EXISTS sr_one_running ON spawn_runs (agent_id) WHERE status = 'running';
   `);
   // Idempotent upgrade for a pre-existing channels table (no-op on a fresh db).
   for (const col of ["group_name TEXT", "master_id TEXT"]) {

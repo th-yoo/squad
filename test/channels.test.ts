@@ -29,7 +29,7 @@ test("recipientInfos excludes the sender and carries autoSpawn/spawnDisabled", (
   const db = openDb(":memory:");
   seed(db, ["a"]); seed(db, ["master"], false);
   const c = ch.createRoom(db, cfg, "r", ["a", "master"]);
-  reg.setSpawnDisabled(db, "a", true);
+  db.run("UPDATE agents SET spawn_disabled=1 WHERE id=?", ["a"]);   // vestigial column, set directly
   const infos = ch.recipientInfos(db, c.id, "master");
   expect(infos.map((i) => i.agentId)).toEqual(["a"]);
   expect(infos[0]!.spawnDisabled).toBe(true);

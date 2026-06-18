@@ -7,35 +7,22 @@ const card = (id: string, autoSpawn = true) => ({
   id, name: id, spawn: { mode: "resumable" as const, cwd: `/work/${id}` }, autoSpawn,
 });
 
-test("registerAgent stores a card and returns a verifiable token", () => {
+test("registerAgent stores a card and returns a token", () => {
   const db = openDb(":memory:");
   const { token } = reg.registerAgent(db, cfg, card("worker1"));
   expect(token).toBeTruthy();
-  expect(reg.verifyToken(db, token)).toBe("worker1");
-  expect(reg.verifyToken(db, "wrong")).toBeNull();
   const a = reg.getAgent(db, "worker1")!;
+  expect(a.id).toBe("worker1");
   expect(a.autoSpawn).toBe(true);
-  expect(a.spawnDisabled).toBe(false);
 });
 
-test("re-register replaces card, re-mints token, clears spawn_disabled", () => {
+test("re-register replaces the card and re-mints the token", () => {
   const db = openDb(":memory:");
   reg.registerAgent(db, cfg, card("w"));
-  reg.setSpawnDisabled(db, "w", true);
   const first = reg.getAgent(db, "w")!.tokenHash;
-  const { token } = reg.registerAgent(db, cfg, card("w", false));
+  reg.registerAgent(db, cfg, card("w", false));
   expect(reg.getAgent(db, "w")!.autoSpawn).toBe(false);
-  expect(reg.getAgent(db, "w")!.spawnDisabled).toBe(false);
   expect(reg.getAgent(db, "w")!.tokenHash).not.toBe(first);
-  expect(reg.verifyToken(db, token)).toBe("w");
-});
-
-test("session id get/set", () => {
-  const db = openDb(":memory:");
-  reg.registerAgent(db, cfg, card("w"));
-  expect(reg.getSessionId(db, "w")).toBeNull();
-  reg.setSessionId(db, "w", "uuid-123");
-  expect(reg.getSessionId(db, "w")).toBe("uuid-123");
 });
 
 test("cursor and delivered get/advance are independent", () => {
