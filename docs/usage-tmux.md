@@ -49,29 +49,71 @@ the room.
 **Trigger:** the operator decides to have two agents collaborate.
 
 ### Main success scenario
-1. **Operator creates a tmux session + window and starts agent `a1`** — `tmux new -s squad`, then
-   `claude` in the window. Claude inherits that pane's `$TMUX_PANE` and `$TMUX`.
-2. **Operator runs `/squad:join a1 planning` in `a1`.**
-   1. The command runs `squad join a1 planning` in-pane; its `allowed-tools: Bash(squad:*)` means no
-      permission prompt.
-   2. The CLI **auto-starts the daemon** if it isn't running (binds `127.0.0.1:4319`).
-   3. `squad join` reads `$TMUX_PANE` + the socket from `$TMUX` and calls JSON-RPC `room.join`: the
-      daemon **creates room `planning`** (first join), registers `a1`, seats it as a member, and stores
-      `(pane, socket, status=online)`.
-   4. `a1` reports **"joined planning as a1"** and idles at its prompt — implicitly listening (no
-      blocking loop; squad pushes to it).
-3. **Operator opens a second window (`Ctrl-b c`) and starts agent `a2`** — `claude`.
-4. **Operator runs `/squad:join a2 planning` in `a2`** — as step 2, but `planning` already exists, so
-   `room.join` is idempotent: it just seats `a2` and records its pane. `a2` idles.
-5. **`a1` posts the first message** — `squad msg send planning "a2, take the data layer"`.
-   1. The daemon appends it (seq 1) and delivers to the room, excluding the sender.
-   2. For `a2`: the daemon confirms the pane is alive and **idle with an empty `❯` box**, then
-      `tmux send-keys` the line `[squad #planning] a1: a2, take the data layer  (reply: squad msg send
-      planning "…")` + Enter, and advances `a2`'s delivered-watermark to seq 1.
-6. **`a2` receives it as a normal turn**, does the work, and replies with `squad msg send planning "…"`;
-   the daemon injects that into `a1`'s idle pane the same way.
-7. **Operator watches both windows** (`Ctrl-b w`) and/or runs `squad status`, `squad room get
-   planning`. **Goal achieved.**
+
+> A fenced block is what you literally type; a comment notes which pane it runs in. `❯`-prefixed
+> lines are what squad *injects* into a pane.
+
+**1. Operator opens the session and a window for agent `a1`** (the pane gets its own `$TMUX_PANE`/`$TMUX`):
+```bash
+tmux new -s squad                 # window 0 = your cockpit
+# Ctrl-b c → new window, rename "a1" (Ctrl-b ,), then start the agent:
+claude
+```
+
+**2. In the `a1` pane, run the join slash command** (`allowed-tools: Bash(squad:*)` → no prompt):
+```text
+/squad:join a1 planning
+```
+which runs, inside the pane:
+```bash
+squad join a1 planning
+# • auto-starts the daemon on 127.0.0.1:4319 if it's down
+# • reads $TMUX_PANE + the $TMUX socket → JSON-RPC room.join
+# • daemon CREATES room "planning" (first join), seats a1, stores (pane, socket, online)
+# → prints "joined planning as a1", then idles (implicitly listening — no loop)
+```
+
+**3. Operator opens a second window for `a2`:**
+```bash
+# Ctrl-b c → new window "a2", then:
+claude
+```
+
+**4. In the `a2` pane, join the same room** (idempotent — `planning` already exists):
+```text
+/squad:join a2 planning
+```
+```bash
+squad join a2 planning            # just seats a2 + records its pane; a2 idles
+```
+
+**5. `a1` posts the first message** (typed in a1's pane; or from the cockpit with `--as a1`):
+```bash
+squad msg send planning "a2, take the data layer"
+```
+The daemon appends it (seq 1) and, finding `a2`'s pane alive + idle (empty `❯` box), injects into `a2`:
+```text
+❯ [squad #planning] a1: a2, take the data layer  (reply: squad msg send planning "…")
+```
+then advances a2's delivered-watermark to seq 1.
+
+**6. `a2` reads that as a normal turn, works, and replies** — injected back into `a1`'s idle pane:
+```bash
+# a2 runs:
+squad msg send planning "data layer scaffolded — schema in db.ts"
+```
+```text
+# appears in a1's pane:
+❯ [squad #planning] a2: data layer scaffolded — schema in db.ts  (reply: squad msg send planning "…")
+```
+
+**7. Operator watches / inspects — goal achieved:**
+```bash
+# Ctrl-b w          switch between the a1 / a2 windows to watch live
+squad status                      # {"ok":true}
+squad room get planning           # {name, members:["a1","a2"], messageCount: …}
+squad msg read planning           # (in a member pane) print backlog + advance that member's cursor
+```
 
 ### Extensions
 - **1a. Agent not in tmux:** `squad join` finds no `$TMUX_PANE` → errors "must run inside tmux"; start a
@@ -100,6 +142,18 @@ the room.
 - **Delivery primitive:** `tmux send-keys -l <text>` then `Enter`, scoped to the member's socket
   (`tmux -S <socket>`; default `/tmp/tmux-<uid>/default`).
 - **Idle detection:** the Claude TUI prompt `❯` with an empty box = idle; footer "esc to interrupt" = busy.
+
+**Wire level** — what the CLI sends under the hood; handy for debugging with `curl`:
+```bash
+# mutations → JSON-RPC POST /rpc  (identity = the X-Squad-Agent header)
+curl -s localhost:4319/rpc -H 'X-Squad-Agent: a1' -H 'content-type: application/json' \
+  -d '{"id":1,"method":"room.join","params":{"room":"planning","pane":"%3","socket":"/tmp/tmux-1000/default"}}'
+curl -s localhost:4319/rpc -H 'X-Squad-Agent: a1' -H 'content-type: application/json' \
+  -d '{"id":1,"method":"msg.send","params":{"room":"planning","text":"hi a2"}}'
+# reads → plain GET
+curl -s localhost:4319/groups/planning            # {name, members, messageCount}
+curl -s 'localhost:4319/whoami?pane=%3'           # {"id":"a1"}  ← how the CLI resolves its own id
+```
 
 ## tmux cheat-sheet (prefix `Ctrl-b`)
 
