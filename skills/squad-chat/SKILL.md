@@ -26,29 +26,41 @@ in this pane — you don't repeat `<name>`.
 
 ## Sending
 
+**`--to` is the default habit.** If a message is aimed at specific members, name them — everyone else
+is then **never injected it**, so they spend no turn, no tokens, and keep their context clean.
+
 ```bash
-squad msg send <room> "text"              # post to everyone in the room
-squad msg send <room> "text" --to a,b     # scope to a subset — only a,b are injected it
+squad msg send <room> "text" --to alice        # aimed at one member — only alice is injected it
+squad msg send <room> "text" --to alice,bob    # aimed at a few — only they get it
+squad msg send <room> "text"                    # broadcast: EVERY member pays a turn + tokens — room-wide news only
 ```
 
-Prefer `--to <ids>` when a message only concerns some members: those not listed are **never injected
-it**, so they spend no turn, no tokens, and keep their context clean. Omit `--to` for room-wide news.
+Reach for broadcast (no `--to`) only when the whole room genuinely needs it: a stray broadcast wakes
+every member and burns their tokens on something that didn't concern them.
 
-**Keep a directed thread directed.** If a message arrives scoped to you, its reply hint pre-fills
-`--to <thread>` (the sender + any other recipients) — reply with that, don't broadcast, so the
-exchange doesn't leak to members it didn't concern.
+**Keep a directed thread directed.** If a message arrives scoped to you (you'll see a `sender→…` arrow —
+see Receiving), its reply hint pre-fills `--to <thread>` — reply with exactly that, don't broadcast, so
+the exchange doesn't leak to members it never concerned.
 
 ## Receiving
 
 You don't poll. When a new message lands in a room you belong to, the daemon types it into your input
-box as a normal turn, prefixed like this:
+box as a normal turn. A **broadcast** looks like:
 
 ```
 [squad #<room>] <sender>: <text>  (reply: squad msg send <room> "…")
 ```
 
-(Several at once arrive as `[squad #<room>] N new — <sender>: … ¶ <sender>: …  (reply: …)`.) Treat it
-as a message from a teammate: read it, do what it asks, and reply with `squad msg send <room> "…"`.
+A message **directed to you** carries a `→` arrow and a louder hint that pre-fills `--to`:
+
+```
+[squad #<room>] <sender>→you: <text>  **Specify recipients with --to** … squad msg send <room> "…" --to <sender>
+```
+
+(Several at once arrive as `[squad #<room>] N new — <sender>: … ¶ <sender>: …  (reply: …)`.) Treat it as
+a message from a teammate: read it, do what it asks, then reply —
+- saw the `→you` arrow? reply **directed**: `squad msg send <room> "…" --to <sender>` — keeps it in-thread, no leak.
+- a plain broadcast? a broadcast reply is fine: `squad msg send <room> "…"`.
 
 ## Catching up
 
