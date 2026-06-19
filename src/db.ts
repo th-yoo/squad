@@ -13,21 +13,17 @@ function migrate(db: Database): void {
   db.exec(`
     CREATE TABLE IF NOT EXISTS agents (
       id TEXT PRIMARY KEY, name TEXT, description TEXT, card_json TEXT,
-      session_id TEXT, token_hash TEXT,
-      auto_spawn INTEGER NOT NULL DEFAULT 1,
-      spawn_disabled INTEGER NOT NULL DEFAULT 0,
       created_at INTEGER
     );
     CREATE TABLE IF NOT EXISTS channels (
-      id TEXT PRIMARY KEY, kind TEXT NOT NULL, name TEXT,
-      dm_key TEXT UNIQUE, next_seq INTEGER NOT NULL DEFAULT 1,
-      turn_budget INTEGER NOT NULL,
-      group_name TEXT, master_id TEXT,
-      created_at INTEGER
+      id TEXT PRIMARY KEY, name TEXT, group_name TEXT,
+      next_seq INTEGER NOT NULL DEFAULT 1, created_at INTEGER
     );
     CREATE UNIQUE INDEX IF NOT EXISTS chan_group ON channels(group_name) WHERE group_name IS NOT NULL;
     CREATE TABLE IF NOT EXISTS memberships (
-      channel_id TEXT, agent_id TEXT, PRIMARY KEY (channel_id, agent_id)
+      channel_id TEXT, agent_id TEXT,
+      pane TEXT, tmux_socket TEXT, status TEXT NOT NULL DEFAULT 'online',
+      PRIMARY KEY (channel_id, agent_id)
     );
     CREATE TABLE IF NOT EXISTS messages (
       id TEXT PRIMARY KEY, channel_id TEXT NOT NULL, seq INTEGER NOT NULL,
@@ -45,8 +41,4 @@ function migrate(db: Database): void {
       PRIMARY KEY (channel_id, agent_id)
     );
   `);
-  // Idempotent upgrade for a pre-existing channels table (no-op on a fresh db).
-  for (const col of ["group_name TEXT", "master_id TEXT"]) {
-    try { db.exec(`ALTER TABLE channels ADD COLUMN ${col}`); } catch { /* column already exists */ }
-  }
 }

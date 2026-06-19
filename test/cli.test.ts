@@ -1,102 +1,167 @@
 import { test, expect } from "bun:test";
 import { freshDb } from "./helpers.ts";
-import { Sse } from "../src/sse.ts";
 import { buildApp } from "../src/http.ts";
-import { mkdtempSync, writeFileSync, rmSync, readFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { main, installAccountMcp, uninstallAccountMcp } from "../cli/squad.ts";
+import { main } from "../cli/squad.ts";
 
+// Drive the CLI through the in-process HTTP handler: fetchImpl = the app itself.
 function harness() {
   const db = freshDb();
-  const cfg = { turnBudget: 20, inboxPeek: 20, workdirRoot: "/", allowedTools: ["Read"], envDenylist: ["PATH"] };
-  const app = buildApp({ db, cfg: cfg as any, sse: new Sse(), now: () => 1 });
+  const app = buildApp({ db, cfg: { inboxPeek: 20 }, now: () => 1 });
+  // run a command with identity supplied via SQUAD_AGENT_ID (the me() override path).
   const run = (argv: string[], as?: string) =>
     main(argv, { SQUAD_SERVER_URL: "http://x", ...(as ? { SQUAD_AGENT_ID: as } : {}) }, (req) => app(req));
-  return { run };
+  // run a command in a tmux pane (no SQUAD_AGENT_ID) — identity resolves via /whoami.
+  const runInPane = (argv: string[], pane: string, tmux = "/sock,0,1") =>
+    main(argv, { SQUAD_SERVER_URL: "http://x", TMUX_PANE: pane, TMUX: tmux }, (req) => app(req));
+  return { db, app, run, runInPane };
 }
 const J = async (p: Promise<{ out: string }>): Promise<any> => JSON.parse((await p).out);
 
-test("room create seats the caller as master; room ls lists it", async () => {
+test("join requires a tmux pane; without $TMUX_PANE it errors", async () => {
+  const { run } = harness();
+  const r = await run(["join", "alice", "ops"]); // no TMUX_PANE in env
+  expect(r.code).toBe(1);
+  expect(r.out).toContain("must run inside tmux");
+});
+
+test("join <name> <room> registers the pane; whoami then resolves identity", async () => {
+  const { runInPane, run } = harness();
+  const j = await runInPane(["join", "alice", "ops"], "%1");
+  expect(j.code).toBe(0);
+  // join is the only identity bootstrap: later pane-based commands resolve to alice.
+  const ib = await runInPane(["msg", "inbox"], "%1");
+  expect(ib.code).toBe(0);
+  expect(JSON.parse(ib.out)).toEqual([]); // member, no unread yet
+  // the room now exists and lists alice as a member.
+  expect(await J(run(["room", "ls"]))).toEqual([{ name: "ops", members: ["alice"] }]);
+});
+
+test("join → msg send → msg read round-trip", async () => {
+  // join registers each agent via its pane; identity for the message commands is then
+  // supplied via --as/SQUAD_AGENT_ID. (A real send runs pty delivery which probes tmux and,
+  // with no live panes, flips the seat offline — so we don't lean on /whoami after a send.)
+  const { runInPane, run } = harness();
+  await runInPane(["join", "alice", "ops"], "%1");
+  await runInPane(["join", "bob", "ops"], "%2");
+
+  // alice sends; bob has it unread.
+  expect((await run(["msg", "send", "ops", "hello", "bob"], "alice")).code).toBe(0);
+  const ib = await J(run(["msg", "inbox"], "bob"));
+  expect(ib).toHaveLength(1);
+  expect(ib[0].group).toBe("ops");
+  expect(ib[0].unread).toBe(1);
+
+  // bob reads → sees the message and the cursor advances (inbox now empty).
+  const read = await run(["msg", "read", "ops"], "bob");
+  expect(read.code).toBe(0);
+  const msgs = JSON.parse(read.out);
+  expect(msgs).toHaveLength(1);
+  expect(msgs[0].content.text).toBe("hello bob");
+  expect(msgs[0].senderId).toBe("alice");
+  expect(await J(run(["msg", "inbox"], "bob"))).toEqual([]); // caught up
+});
+
+test("room create / ls / get / rm", async () => {
   const { run } = harness();
   expect((await run(["room", "create", "team"], "boss")).code).toBe(0);
-  expect(await J(run(["room", "ls"], "boss"))).toEqual([{ name: "team", masterId: "boss", members: ["boss"] }]);
+  expect(await J(run(["room", "ls"]))).toEqual([{ name: "team", members: ["boss"] }]);
+
+  const got = await J(run(["room", "get", "team"]));
+  expect(got.name).toBe("team");
+  expect(got.members).toEqual(["boss"]);
+  expect(got.messageCount).toBe(0);
+
+  expect((await run(["room", "rm", "team"], "boss")).code).toBe(0);
+  expect(await J(run(["room", "ls"]))).toEqual([]);
 });
 
-test("member add joins; msg send → inbox → read advances cursor", async () => {
+test("member add / ls / rm", async () => {
   const { run } = harness();
   await run(["room", "create", "team"], "boss");
-  await run(["member", "add", "w", "team"], "boss");
-  await run(["msg", "send", "team", "hi", "--id", "m1"], "boss");
-  const ib = await J(run(["msg", "inbox"], "w"));
-  expect(ib[0].group).toBe("team"); expect(ib[0].unread).toBe(1);
-  expect((await run(["msg", "read", "team"], "w")).code).toBe(0);
-  expect((await J(run(["msg", "inbox"], "w"))).length).toBe(0);   // caught up
+  expect((await run(["member", "add", "w", "team"], "boss")).code).toBe(0);
+
+  const members = (await J(run(["member", "ls", "team"]))).map((m: any) => m.agentId).sort();
+  // member ls excludes nobody (excludeSenderId="") → both boss and w.
+  expect(members).toEqual(["boss", "w"]);
+
+  expect((await run(["member", "rm", "w", "team"], "boss")).code).toBe(0);
+  expect(await J(run(["room", "get", "team"]))).toMatchObject({ members: ["boss"] });
 });
 
-test("member add --live → autoSpawn false; plain → true", async () => {
-  const db = freshDb();
-  const cfg = { turnBudget: 20, inboxPeek: 20, workdirRoot: "/", allowedTools: ["Read"], envDenylist: ["PATH"] };
-  const app = buildApp({ db, cfg: cfg as any, sse: new Sse(), now: () => 1 });
-  const cards: any[] = [];
-  const fetchImpl = async (req: Request) => {
-    if (req.method === "POST" && new URL(req.url).pathname === "/agents") cards.push(await req.clone().json());
-    return app(req);
-  };
-  await main(["member", "add", "p1", "team", "--live"], { SQUAD_SERVER_URL: "http://x", SQUAD_AGENT_ID: "x" }, fetchImpl);
-  await main(["member", "add", "w", "team"], { SQUAD_SERVER_URL: "http://x", SQUAD_AGENT_ID: "x" }, fetchImpl);
-  expect(cards.find((c) => c.id === "p1").autoSpawn).toBe(false); // --live
-  expect(cards.find((c) => c.id === "w").autoSpawn).toBe(true);   // plain
-});
-
-test("member rename changes the id everywhere incl mastership", async () => {
+test("member rename runs AS the target id and changes it everywhere", async () => {
   const { run } = harness();
   await run(["room", "create", "ops"], "boss");
-  expect((await run(["member", "rename", "boss", "main-ct"])).code).toBe(0);
-  expect(await J(run(["room", "ls"], "main-ct"))).toEqual([{ name: "ops", masterId: "main-ct", members: ["main-ct"] }]);
+  // rename needs no caller identity — it acts on the target id directly.
+  expect((await run(["member", "rename", "boss", "captain"])).code).toBe(0);
+  expect(await J(run(["room", "ls"]))).toEqual([{ name: "ops", members: ["captain"] }]);
 });
 
-test("msg read nonexistent returns code 1", async () => {
+test("status hits /health", async () => {
+  const { run } = harness();
+  const r = await run(["status"]);
+  expect(r.code).toBe(0);
+  expect(JSON.parse(r.out)).toEqual({ ok: true });
+});
+
+test("msg read on a nonexistent room → code 1", async () => {
   const { run } = harness();
   await run(["room", "create", "myteam"], "alice");
   expect((await run(["msg", "read", "nonexistent"], "alice")).code).toBe(1);
 });
 
-test("msg read member-but-no-unread returns code 0 and []", async () => {
+test("msg read for a member with no unread → code 0 and []", async () => {
   const { run } = harness();
   await run(["room", "create", "team"], "boss");
   await run(["member", "add", "w", "team"], "boss");
   const r = await run(["msg", "read", "team"], "w");
-  expect(r.code).toBe(0); expect(r.out).toBe("[]");
+  expect(r.code).toBe(0);
+  expect(r.out).toBe("[]");
 });
 
-test("room set changes the master; member rm + room rm via DELETE", async () => {
+test("commands needing identity report 'no identity' when unresolved", async () => {
   const { run } = harness();
+  // no --as, no SQUAD_AGENT_ID, no TMUX_PANE → me() is null.
+  for (const argv of [
+    ["room", "create", "team"],
+    ["room", "rm", "team"],
+    ["member", "add", "w", "team"],
+    ["member", "rm", "w", "team"],
+    ["msg", "send", "team", "hi"],
+    ["msg", "read", "team"],
+    ["msg", "inbox"],
+  ]) {
+    const r = await run(argv);
+    expect(r.code).toBe(1);
+    expect(r.out).toContain("no identity");
+  }
+});
+
+test("--as overrides identity for a send", async () => {
+  const { app, run } = harness();
   await run(["room", "create", "team"], "boss");
   await run(["member", "add", "w", "team"], "boss");
-  await run(["room", "set", "team", "w"], "boss");
-  expect((await J(run(["room", "get", "team"], "boss"))).masterId).toBe("w");
-  expect((await run(["member", "rm", "w", "team"], "boss")).code).toBe(0);
-  expect((await J(run(["room", "get", "team"], "boss"))).members).toEqual(["boss"]);
-  expect((await run(["room", "rm", "team"], "boss")).code).toBe(0);
-  expect(await J(run(["room", "ls"], "boss"))).toEqual([]);
+  // identity supplied via --as instead of env; goes through the same in-process app.
+  const r = await main(["msg", "send", "--as", "w", "team", "from", "w"],
+    { SQUAD_SERVER_URL: "http://x" }, (req) => app(req));
+  expect(r.code).toBe(0);
+  // boss sees w's message as unread.
+  const ib = await J(run(["msg", "inbox"], "boss"));
+  expect(ib).toHaveLength(1);
+  expect(ib[0].peek[0].content.text).toBe("from w");
+  expect(ib[0].peek[0].senderId).toBe("w");
 });
 
-test("installAccountMcp: idempotent RMW of ~/.claude.json with the ${SQUAD_AGENT_ID} header; uninstall removes it", () => {
-  const root = mkdtempSync(`${tmpdir()}/squad-mcp-`);
-  // fresh (no file) → creates it
-  installAccountMcp("http://127.0.0.1:4319", root);
-  let j = JSON.parse(readFileSync(`${root}/.claude.json`, "utf8"));
-  expect(j.mcpServers.squad).toEqual({ type: "sse", url: "http://127.0.0.1:4319/mcp/sse", headers: { "X-Squad-Agent": "${SQUAD_AGENT_ID}" } });
-  // preserves other keys + idempotent
-  writeFileSync(`${root}/.claude.json`, JSON.stringify({ theme: "dark", mcpServers: { other: { type: "stdio" } } }));
-  installAccountMcp("http://127.0.0.1:4319", root);
-  j = JSON.parse(readFileSync(`${root}/.claude.json`, "utf8"));
-  expect(j.theme).toBe("dark");
-  expect(j.mcpServers.other).toEqual({ type: "stdio" });
-  expect(j.mcpServers.squad.type).toBe("sse");
-  uninstallAccountMcp(root);
-  j = JSON.parse(readFileSync(`${root}/.claude.json`, "utf8"));
-  expect(j.mcpServers.squad).toBeUndefined();
-  expect(j.mcpServers.other).toEqual({ type: "stdio" });   // untouched
-  rmSync(root, { recursive: true, force: true });
+test("msg send by a non-member → code 1 (server rejects)", async () => {
+  const { run } = harness();
+  await run(["room", "create", "team"], "boss");
+  const r = await run(["msg", "send", "team", "intruder"], "stranger");
+  expect(r.code).toBe(1);
+  expect(r.out).toContain("not a member");
+});
+
+test("unknown command → code 1", async () => {
+  const { run } = harness();
+  const r = await run(["frobnicate"]);
+  expect(r.code).toBe(1);
+  expect(r.out).toContain("unknown command");
 });

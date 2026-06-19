@@ -1,34 +1,47 @@
 import { test, expect } from "bun:test";
 import { freshDb } from "./helpers.ts";
-import { Sse } from "../src/sse.ts";
 import { buildApp } from "../src/http.ts";
 
 function harness() {
   const db = freshDb();
-  const cfg = { turnBudget: 20, inboxPeek: 20, workdirRoot: "/", allowedTools: ["Read"], envDenylist: ["PATH"] };
-  const app = buildApp({ db, cfg: cfg as any, sse: new Sse(), now: () => 1 });
+  const app = buildApp({ db, cfg: { inboxPeek: 20 }, now: () => 1 });
   const req = (method: string, path: string, as: string, body?: unknown) =>
-    app(new Request("http://x" + path, { method, headers: { "X-Squad-Agent": as, "content-type": "application/json" }, body: body === undefined ? undefined : JSON.stringify(body) }));
-  const reg = (id: string) => req("POST", "/agents", id, { id, name: id, spawn: { mode: "resumable", cwd: "/" }, autoSpawn: false });
+    app(new Request("http://x" + path, {
+      method,
+      headers: { "X-Squad-Agent": as, "content-type": "application/json" },
+      body: body === undefined ? undefined : JSON.stringify(body),
+    }));
+  // JSON-RPC mutation helper (identity via header).
+  const rpc = (as: string, method: string, params?: unknown) =>
+    app(new Request("http://x/rpc", {
+      method: "POST",
+      headers: { "X-Squad-Agent": as, "content-type": "application/json" },
+      body: JSON.stringify({ id: 1, method, params: params ?? {} }),
+    }));
+  const reg = (id: string) =>
+    app(new Request("http://x/rpc", {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ id: 1, method: "agent.register", params: { id, name: id } }),
+    }));
   const channelId = () => db.query<{ id: string }, [string]>("SELECT id FROM channels WHERE group_name=?").get("team")!.id;
   const exists = (tbl: string, col: string, id: string) => !!(db.query(`SELECT 1 x FROM ${tbl} WHERE ${col}=?`) as any).get(id);
-  return { db, req, reg, channelId, exists };
+  const result = async (res: Response) => (await res.json() as any).result;
+  return { db, req, rpc, reg, channelId, exists, result };
 }
 
-// room "team": boss (master+member), w1, w2; one message.
+// room "team": boss (creator+member), w1, w2; one message.
 async function seed(h: ReturnType<typeof harness>) {
   await h.reg("boss"); await h.reg("w1"); await h.reg("w2");
-  await h.req("POST", "/groups", "boss", { name: "team", master: true });
-  await h.req("POST", "/groups/team/join", "w1");
-  await h.req("POST", "/groups/team/join", "w2");
-  await h.req("POST", "/groups/team/messages", "boss", { id: "m1", text: "order" });
+  await h.rpc("boss", "room.create", { room: "team" });
+  await h.rpc("w1", "room.join", { room: "team" });
+  await h.rpc("w2", "room.join", { room: "team" });
+  await h.rpc("boss", "msg.send", { room: "team", text: "order" });
 }
 
-test("GET /groups/:room → master, members, message count", async () => {
+test("GET /groups/:room → name, members, message count", async () => {
   const h = harness(); await seed(h);
   const g: any = await (await h.req("GET", "/groups/team", "boss")).json();
   expect(g.name).toBe("team");
-  expect(g.masterId).toBe("boss");
   expect(g.members.sort()).toEqual(["boss", "w1", "w2"]);
   expect(g.messageCount).toBe(1);
 });
@@ -39,30 +52,38 @@ test("GET /groups/:room/members → recipient infos", async () => {
   expect(ms.map((m: any) => m.agentId).sort()).toEqual(["boss", "w1", "w2"]);
 });
 
-test("POST /groups/:room/master seats a different member as master", async () => {
+test("GET /groups/:room/messages round-trips the stored message", async () => {
   const h = harness(); await seed(h);
-  await h.req("POST", "/groups/team/master", "boss", { master: "w1" });
-  const g: any = await (await h.req("GET", "/groups/team", "boss")).json();
-  expect(g.masterId).toBe("w1");
+  const msgs: any = await (await h.req("GET", "/groups/team/messages?since=0", "boss")).json();
+  expect(msgs.length).toBe(1);
+  expect(msgs[0].seq).toBe(1);
+  expect(msgs[0].senderId).toBe("boss");
+  expect(msgs[0].content.text).toBe("order");
 });
 
-test("DELETE member removes its rows and demotes master to null", async () => {
+test("member.add seats a new agent into the room", async () => {
   const h = harness(); await seed(h);
-  const cid = h.channelId();
-  const r = await h.req("DELETE", "/groups/team/members/boss", "w1"); // remove the master, by another member
-  expect(r.status).toBe(200);
+  await h.reg("late");
+  const r = await h.result(await h.rpc("boss", "member.add", { room: "team", agent: "late" }));
+  expect(r).toEqual({ added: "late", room: "team" });
+  const g: any = await (await h.req("GET", "/groups/team", "boss")).json();
+  expect(g.members.sort()).toEqual(["boss", "late", "w1", "w2"]);
+});
+
+test("member.remove removes its membership + cursor rows", async () => {
+  const h = harness(); await seed(h);
+  const r = await h.result(await h.rpc("w1", "member.remove", { room: "team", agent: "boss" })); // remove boss, by another member
+  expect(r).toEqual({ removed: "boss", room: "team" });
   expect(h.exists("memberships", "agent_id", "boss")).toBe(false);
   expect(h.exists("cursors", "agent_id", "boss")).toBe(false);
   const g: any = await (await h.req("GET", "/groups/team", "w1")).json();
-  expect(g.masterId).toBeNull();
   expect(g.members.sort()).toEqual(["w1", "w2"]);
-  expect(cid).toBeDefined();
 });
 
-test("DELETE /groups/:room cascades every channel table and returns members", async () => {
+test("room.delete cascades every channel table and returns members", async () => {
   const h = harness(); await seed(h);
   const cid = h.channelId();
-  const r: any = await (await h.req("DELETE", "/groups/team", "boss")).json();
+  const r = await h.result(await h.rpc("boss", "room.delete", { room: "team" }));
   expect(r.deleted).toBe("team");
   expect(r.members.sort()).toEqual(["boss", "w1", "w2"]);
   for (const [tbl, col] of [["channels", "id"], ["memberships", "channel_id"], ["messages", "channel_id"], ["cursors", "channel_id"], ["delivered", "channel_id"]] as const) {
@@ -71,9 +92,15 @@ test("DELETE /groups/:room cascades every channel table and returns members", as
   expect(await (await h.req("GET", "/groups", "boss")).json()).toEqual([]);
 });
 
-test("delete/remove require room membership (403 for a non-member)", async () => {
+test("room.delete / member.remove require room membership (error 403 for a non-member)", async () => {
   const h = harness(); await seed(h);
   await h.reg("stranger");
-  expect((await h.req("DELETE", "/groups/team", "stranger")).status).toBe(403);
-  expect((await h.req("DELETE", "/groups/team/members/w1", "stranger")).status).toBe(403);
+  expect((await (await h.rpc("stranger", "room.delete", { room: "team" })).json() as any).error.code).toBe(403);
+  expect((await (await h.rpc("stranger", "member.remove", { room: "team", agent: "w1" })).json() as any).error.code).toBe(403);
+});
+
+test("room.delete on a nonexistent group returns error 404", async () => {
+  const h = harness(); await seed(h);
+  const res = await h.rpc("boss", "room.delete", { room: "ghost" });
+  expect((await res.json() as any).error.code).toBe(404);
 });

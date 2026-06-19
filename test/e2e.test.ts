@@ -1,44 +1,118 @@
 import { test, expect } from "bun:test";
-import { openDb } from "../src/db.ts";
-import { Sse } from "../src/sse.ts";
-import { makeTools } from "../src/mcp.ts";
-import * as reg from "../src/registry.ts";
-import * as groups from "../src/groups.ts";
+import { freshDb } from "./helpers.ts";
+import { buildApp } from "../src/http.ts";
 
-// Pure-bus recursive army: prove boss→platoon→squad refine-down / report-up via LIVE members
-// (parked next_message resolved by send over SSE). No orchestrator, no spawn.
-test("recursive army via live members: order refines down, report aggregates up (no spawn)", async () => {
-  const db = openDb(":memory:");
-  const cfg: any = { turnBudget: 100, inboxPeek: 20, workdirRoot: "/", envDenylist: [] };
-  const sse = new Sse();
-  const tools = makeTools({ db, cfg, sse, now: () => 1 });
-  const card = (id: string) => ({ id, name: id, autoSpawn: false, spawn: { mode: "resumable", cwd: "/" } });
+// Flat multi-room chat e2e, driven through the in-process HTTP handler.
+// No spawning / SSE / orchestrator anymore: members join rooms (with fake panes — pty
+// delivery is a no-op for unregistered/dead panes), send messages, and we assert the
+// shared state via the message log + /inbox + cursor advance. No injection.
 
-  // org: boss(master of company) ; plt1 is a slave in company AND master of platoon1 ; sqd is a slave in platoon1
-  for (const id of ["boss", "plt1", "sqd"]) reg.registerAgent(db, cfg, card(id));
-  groups.createGroup(db, cfg, "company", "boss");
-  groups.joinGroup(db, "company", "plt1");
-  groups.createGroup(db, cfg, "platoon1", "plt1");
-  groups.joinGroup(db, "platoon1", "sqd");
+const app = () => buildApp({ db: freshDb(), cfg: { inboxPeek: 20 }, now: () => 1 });
 
-  const text1 = (g: { messages: unknown[] }) => (g.messages[0] as any).content?.text ?? "";
-  const nm = (id: string) => tools.next_message({ agentId: id });   // park (or drain pending)
+const R = (method: string, path: string, as: string | null, body?: unknown) =>
+  new Request("http://x" + path, {
+    method,
+    headers: { ...(as ? { "X-Squad-Agent": as } : {}), "content-type": "application/json" },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
 
-  // park all leaves first, then drive the chain hop by hop
-  const sqdWait = nm("sqd");
-  const plt1Wait = nm("plt1");
-  const bossWait = nm("boss");
+const rpc = async (handle: any, as: string | null, method: string, params?: unknown) => {
+  const res = await handle(R("POST", "/rpc", as, { id: 1, method, params: params ?? {} }));
+  return res.json() as Promise<any>;
+};
+const getJson = async (handle: any, path: string, as: string | null = null) => {
+  const res = await handle(R("GET", path, as));
+  return { ok: res.ok, body: await res.json() as any };
+};
 
-  tools.send({ agentId: "boss", group: "company", text: "take the hill" });     // → wakes plt1 in company
-  expect(text1(await plt1Wait)).toBe("take the hill");
+test("two agents chat in a room: join, send, unread, reply, read advances cursor", async () => {
+  const handle = app();
 
-  tools.send({ agentId: "plt1", group: "platoon1", text: "refined: take the hill" }); // → wakes sqd
-  expect(text1(await sqdWait)).toBe("refined: take the hill");
-  const plt1Wait2 = nm("plt1");                                                  // plt1 re-parks for the report
+  // alice and bob join "ops" with fake tmux panes (delivery is a no-op for these panes).
+  expect((await rpc(handle, "alice", "room.join", { room: "ops", pane: "%1", socket: "/s" })).result).toEqual({ joined: "ops" });
+  expect((await rpc(handle, "bob", "room.join", { room: "ops", pane: "%2", socket: "/s" })).result).toEqual({ joined: "ops" });
 
-  tools.send({ agentId: "sqd", group: "platoon1", text: "done: refined: take the hill" }); // → wakes plt1
-  expect(text1(await plt1Wait2)).toBe("done: refined: take the hill");
+  // both are members.
+  const members = (await getJson(handle, "/groups/ops/members")).body.map((m: any) => m.agentId).sort();
+  expect(members).toEqual(["alice", "bob"]);
 
-  tools.send({ agentId: "plt1", group: "company", text: "report up: done" });    // → wakes boss
-  expect(text1(await bossWait)).toBe("report up: done");
+  // alice speaks → bob has 1 unread, alice has 0 (own message).
+  await rpc(handle, "alice", "msg.send", { room: "ops", text: "standup in 5" });
+  expect((await getJson(handle, "/inbox", "bob")).body).toMatchObject([{ group: "ops", unread: 1 }]);
+  expect((await getJson(handle, "/inbox", "alice")).body).toEqual([]);
+
+  // bob reads the log from his cursor, then advances it → inbox clears.
+  let bobInbox = (await getJson(handle, "/inbox", "bob")).body[0];
+  const feed = (await getJson(handle, `/groups/ops/messages?since=${bobInbox.cursor}`)).body;
+  expect(feed.map((m: any) => m.content.text)).toEqual(["standup in 5"]);
+  await rpc(handle, "bob", "cursor.advance", { room: "ops", seq: bobInbox.latestSeq });
+  expect((await getJson(handle, "/inbox", "bob")).body).toEqual([]);
+
+  // bob replies → now alice has 1 unread and sees the reply.
+  await rpc(handle, "bob", "msg.send", { room: "ops", text: "on my way" });
+  const aliceInbox = (await getJson(handle, "/inbox", "alice")).body;
+  expect(aliceInbox).toMatchObject([{ group: "ops", unread: 1 }]);
+  expect(aliceInbox[0].peek[0].content.text).toBe("on my way");
+  expect(aliceInbox[0].peek[0].senderId).toBe("bob");
+
+  // full log has both messages in order.
+  const log = (await getJson(handle, "/groups/ops/messages?since=0")).body;
+  expect(log.map((m: any) => `${m.senderId}:${m.content.text}`)).toEqual([
+    "alice:standup in 5",
+    "bob:on my way",
+  ]);
+});
+
+test("multiple rooms are isolated; a member only sees rooms it joined", async () => {
+  const handle = app();
+  await rpc(handle, "alice", "room.join", { room: "ops", pane: "%1", socket: "/s" });
+  await rpc(handle, "bob", "room.join", { room: "ops", pane: "%2", socket: "/s" });
+  await rpc(handle, "alice", "room.join", { room: "dev", pane: "%1", socket: "/s" });
+  await rpc(handle, "carol", "room.join", { room: "dev", pane: "%3", socket: "/s" });
+
+  // two rooms exist.
+  const rooms = (await getJson(handle, "/groups")).body.map((g: any) => g.name).sort();
+  expect(rooms).toEqual(["dev", "ops"]);
+
+  // a message in "dev" reaches carol but not bob (who isn't in dev).
+  await rpc(handle, "alice", "msg.send", { room: "dev", text: "deploy?" });
+  expect((await getJson(handle, "/inbox", "carol")).body).toMatchObject([{ group: "dev", unread: 1 }]);
+  expect((await getJson(handle, "/inbox", "bob")).body).toEqual([]);
+
+  // alice is in both rooms but her own "dev" message is not unread for her.
+  expect((await getJson(handle, "/inbox", "alice")).body).toEqual([]);
+
+  // a message in "ops" reaches bob, and carol (only in dev) still sees nothing new.
+  await rpc(handle, "bob", "msg.send", { room: "ops", text: "ship it" });
+  expect((await getJson(handle, "/inbox", "alice")).body).toMatchObject([{ group: "ops", unread: 1 }]);
+  expect((await getJson(handle, "/inbox", "carol")).body).toMatchObject([{ group: "dev", unread: 1 }]);
+});
+
+test("member.add lets a third agent into the conversation; room.delete tears it down", async () => {
+  const handle = app();
+  await rpc(handle, "alice", "room.join", { room: "ops", pane: "%1", socket: "/s" });
+  await rpc(handle, "alice", "msg.send", { room: "ops", text: "msg before carol" });
+
+  // alice adds carol; carol starts caught-up (only sees post-join messages).
+  await rpc(handle, "alice", "member.add", { room: "ops", agent: "carol" });
+  expect((await getJson(handle, "/inbox", "carol")).body).toEqual([]); // didn't see the pre-join msg
+
+  await rpc(handle, "alice", "msg.send", { room: "ops", text: "welcome carol" });
+  expect((await getJson(handle, "/inbox", "carol")).body).toMatchObject([{ group: "ops", unread: 1 }]);
+
+  // deleting the room removes it and its members.
+  const del = await rpc(handle, "alice", "room.delete", { room: "ops" });
+  expect(del.result.deleted).toBe("ops");
+  expect(del.result.members.sort()).toEqual(["alice", "carol"]);
+  expect((await getJson(handle, "/groups")).body).toEqual([]);
+  expect((await getJson(handle, "/groups/ops")).ok).toBe(false); // gone
+});
+
+test("non-member send is rejected (403)", async () => {
+  const handle = app();
+  await rpc(handle, "alice", "room.create", { room: "ops" });
+  const r = await rpc(handle, "stranger", "msg.send", { room: "ops", text: "let me in" });
+  expect(r.result).toBeUndefined();
+  expect(r.error.code).toBe(403);
+  expect(r.error.message).toContain("not a member");
 });

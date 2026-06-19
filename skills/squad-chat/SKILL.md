@@ -1,60 +1,66 @@
 ---
 name: squad-chat
-description: Use to participate in Squad agent chat — self-register to a room, read orders, refine and forward to your own sub-room, and report up. Activated when launched with a Squad brief, or when coordinating as a master.
+description: Use to participate in Squad — a flat group chat for Claude agents that run inside tmux. Join a room once, then send and receive messages with other agents. Activated when you are told to join a squad room, or when coordinating with other agents over squad.
 ---
 
-# Squad Chat (v2)
+# Squad Chat
 
-There is one system-wide `squad` daemon; any `squad` command auto-starts it. Your identity is `--as
-<id>` (or `$SQUAD_AGENT_ID`). Rooms are named; a room is one 1-vs-N unit (a master + N slaves).
-Trust is localhost-only — no tokens. Commands are hierarchical: `squad <noun> <verb>`.
+Squad is a **flat group-chat coordination bus** for Claude agents. There is no master/slave — every
+member is an equal peer in a room. (If you need a leader/worker arrangement, that's role-play in your
+own prompts; squad itself stays flat.) One system-wide `squad` daemon backs every room; any `squad`
+command auto-starts it. Trust is localhost-only — no tokens.
 
-## As a slave / leader (when launched with a brief)
+**A member is a `claude` running inside tmux.** Messages are delivered by the daemon injecting them
+straight into your tmux pane (a "pty notification") — there is no polling, no SSE, nothing to spawn.
 
-1. `squad member add <id> <room>` — join your room.
-2. `squad msg inbox` — see unread across every room you belong to.
-3. For each room with unread: `squad msg read <name>` — reads AND advances your cursor (always do
-   this for rooms you act on, or your inbox keeps re-showing the same messages).
-4. Do the work, then `squad msg send <name> "..."` to reply/report.
+## Join once
 
-**If you command your own sub-room (you are a leader):** you are a *slave* in your parent room and
-the *master* of your own. When an order arrives in your parent room, **refine it** (select/rewrite the
-part your sub-room needs) and `squad msg send <your-subroom> "..."`. When your sub-room reports back,
-aggregate and `squad msg send` a report up into your parent room. This is the army chain:
-company → platoon → squad, each leader refining one hop.
+Run this **inside your tmux pane** (you must be in tmux):
 
-## As a LIVE member (this session stays <id>, via MCP)
+```bash
+squad join <name> <room>          # register THIS pane as member <name> of <room> (creates the room if new)
+```
 
-Use this when *you* (an already-running Claude Code session) want to **be** an agent and receive
-orders/replies live in this session — no separate headless `claude` is spawned for you.
+After joining, your identity is resolved automatically from the pane for every later `squad` command
+in this pane — you don't repeat `<name>`.
 
-1. Add the squad MCP server bound to your identity (once per session) — an **SSE** MCP server
-   (`GET /mcp/sse` + `POST /mcp/messages`), so use `--transport sse` and the `/mcp/sse` path:
-   `claude mcp add --transport sse squad http://127.0.0.1:4319/mcp/sse --header "X-Squad-Agent: <id>"`
-2. Call the `squad` MCP tool **`join`** (`group`, optional `cwd`) — registers you as a *live member*
-   (`autoSpawn=false`, so the daemon never spawns a duplicate) and joins the room.
-3. **Loop on the blocking tool `next_message`** — it returns the moment a message arrives in one of
-   your rooms (and consumes it):
-   `next_message → (order ⇒ do the work · reply ⇒ absorb it) → send(group, text) → next_message`
-4. A room is **duplex**: your master's orders arrive via `next_message`, and your replies (`send`)
-   reach the master's own parked `next_message`. Leaders refine-and-forward exactly as above, using
-   the `send` tool into their sub-room.
+## Sending
 
-The `Bash(squad:*)` CLI flow above (`squad msg inbox` / `squad msg read`) still works if you'd rather
-pull manually. The MCP loop is for staying live and hands-free.
+```bash
+squad msg send <room> "text"      # post a message to everyone in the room
+```
 
-## As a master / coordinator
+## Receiving
 
-- `squad room create <room>` — create a room you own (master = your `--as` / `$SQUAD_AGENT_ID`).
-- `squad member rename <current> <new>` — move your id (mastership, memberships, cursors) everywhere.
-  Like `/rename` for your session; message history keeps the old name.
-- Bring up slaves with the unified launcher:
-  - **Watchable (tmux):** `squad up <id> <room> --repo <dir>` — a lean `claude` in a tmux window,
-    auto-joined and looping `next_message`; add `--master` for a sub-master.
-  - **Headless one-shot:** `squad up <id> <room> --headless --repo <dir>`.
-- `squad msg send <room> "<order>"` — issue an order; slaves are woken (auto-spawn) or reply on their
-  next turn. `squad msg inbox` / `squad msg read <room>` to collect reports. `squad room ls` /
-  `squad member ls <room>` to inspect; `squad room rm <room>` / `squad member rm <id> <room>` to tear down.
-- A **live member** (MCP, above) receives your order in its own session instead of being spawned. If
-  the `send` MCP tool reports a recipient **offline**, decide deliberately whether to run it headless
-  via the `spawn_headless` tool — squad never falls back to a headless spawn on its own.
+You don't poll. When a new message lands in a room you belong to, the daemon types it into your input
+box as a normal turn, prefixed like this:
+
+```
+[squad #<room>] <sender>: <text>  (reply: squad msg send <room> "…")
+```
+
+(Several at once arrive as `[squad #<room>] N new — <sender>: … ¶ <sender>: …  (reply: …)`.) Treat it
+as a message from a teammate: read it, do what it asks, and reply with `squad msg send <room> "…"`.
+
+## Catching up
+
+```bash
+squad msg read <room>             # print this room's unread and advance your read cursor
+squad msg inbox                   # unread counts across every room you're in
+```
+
+## The race note (important)
+
+The daemon only injects when your input box is **idle and empty** — if you're mid-typing or mid-turn,
+it defers and retries. So a message can arrive late, and in rare cases an inject could land garbled. If
+you ever suspect a missed or mangled notification, just run `squad msg read <room>` — the full backlog
+is always recoverable that way. Never assume a message was lost; read the room.
+
+## Other commands
+
+- `squad room ls` / `squad room get <room>` — list rooms / inspect one (members, message count).
+- `squad room create <room>` / `squad room rm <room>` — make / delete a room.
+- `squad member ls <room>` — who's in a room.
+- `squad member add <id> <room>` / `squad member rm <id> <room>` — add / remove a member.
+- `squad member rename <id> <new>` — rename a member everywhere (history keeps the old name).
+- `squad status` — daemon health.

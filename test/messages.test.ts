@@ -4,7 +4,7 @@ import * as msg from "../src/messages.ts";
 import { CrossChannelIdError } from "../src/messages.ts";
 
 function room(db: any, id = "c") {
-  db.run("INSERT INTO channels (id, kind, next_seq, turn_budget, created_at) VALUES (?, 'room', 1, 20, 0)", [id]);
+  db.run("INSERT INTO channels (id, next_seq, created_at) VALUES (?, 1, 0)", [id]);
   return id;
 }
 const nm = (id: string, sender: string, channelId = "c") => ({

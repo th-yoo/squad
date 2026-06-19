@@ -1,164 +1,186 @@
 import type { Database } from "bun:sqlite";
+import { randomUUID } from "node:crypto";
 import * as reg from "./registry.ts";
 import * as ch from "./channels.ts";
 import * as groups from "./groups.ts";
 import * as msg from "./messages.ts";
 import { CrossChannelIdError } from "./messages.ts";
-import { dispatch } from "./dispatch.ts";
 import { resolveAgent } from "./auth.ts";
-import type { Sse } from "./sse.ts";
-import { sendBodySchema, normalizeId, type ValidationCfg } from "./types.ts";
+import { deliverRoom } from "./deliver.ts";
+import { normalizeId } from "./types.ts";
 import { z } from "zod";
 
-export interface AppCfg extends ValidationCfg { turnBudget: number; inboxPeek: number; }
-export interface AppDeps {
-  db: Database; cfg: AppCfg; sse: Sse;
-  now?: () => number;
-}
+export interface AppCfg { inboxPeek: number; }
+export interface AppDeps { db: Database; cfg: AppCfg; now?: () => number; }
 
 const json = (data: unknown, status = 200) =>
   new Response(JSON.stringify(data), { status, headers: { "content-type": "application/json" } });
 const err = (status: number, message: string) => json({ error: message }, status);
 
-const groupCreateSchema = z.object({ name: z.string().min(1), master: z.boolean().default(false) });
-const cursorSchema = z.object({ group: z.string().min(1), lastSeq: z.number().int().nonnegative() });
+// JSON-RPC param schemas (mutations go through POST /rpc).
+const P = {
+  "agent.register": z.object({ id: z.string(), name: z.string().min(1), description: z.string().optional() }),
+  "agent.rename": z.object({ to: z.string().min(1) }),
+  "room.create": z.object({ room: z.string().min(1) }),
+  "room.join": z.object({ room: z.string().min(1), pane: z.string().nullable().optional(), socket: z.string().nullable().optional() }),
+  "room.delete": z.object({ room: z.string().min(1) }),
+  "member.add": z.object({ room: z.string().min(1), agent: z.string().min(1) }),
+  "member.remove": z.object({ room: z.string().min(1), agent: z.string().min(1) }),
+  "msg.send": z.object({ room: z.string().min(1), text: z.string() }),
+  "cursor.advance": z.object({ room: z.string().min(1), seq: z.number().int().nonnegative() }),
+};
 
 export function buildApp(deps: AppDeps): (req: Request) => Promise<Response> {
-  const { db, cfg, sse } = deps;
+  const { db, cfg } = deps;
   const now = deps.now ?? (() => Date.now());
 
   return async function handle(req: Request): Promise<Response> {
-   try { // global guard: zod parse / invalid group name / etc. → 400, never an unhandled 500
     const url = new URL(req.url);
     const path = url.pathname;
     const method = req.method;
-    const body = async () => (req.body ? await req.json() : {});
+    // self-asserted identity (trusted on localhost); normalized so it matches stored ids.
+    const whoAmI = (): string | null => {
+      const raw = resolveAgent(req.headers);
+      if (!raw) return null;
+      try { return normalizeId(raw); } catch { return null; }
+    };
 
-    if (method === "GET" && path === "/health") {
-      return json({ ok: true });
-    }
-
-    // Open registration (no identity required to create your own card).
-    if (method === "POST" && path === "/agents") {
-      try { const { card } = reg.registerAgent(db, cfg, await body()); return json({ card }); }
-      catch (e) { return err(400, String((e as Error).message)); }
-    }
-    if (method === "GET" && path === "/agents") return json(reg.listAgents(db));
-
-    // Everything else needs a self-asserted identity (trusted on localhost, spec §5).
-    const me = resolveAgent(req.headers);
-    if (!me) return err(401, "missing X-Squad-Agent identity");
-
-    if (method === "POST" && path === "/groups") {
-      const b = groupCreateSchema.parse(await body());
-      const g = groups.createGroup(db, cfg, b.name, b.master ? me : null);
-      // setMaster is order-independent: it updates master_id even if the group already existed
-      // (e.g. a slave created it first with no master). joinGroup seats a non-master caller.
-      if (b.master) groups.setMaster(db, b.name, me); else groups.joinGroup(db, b.name, me);
-      return json(groups.getGroup(db, b.name) ?? g);
-    }
-    if (method === "GET" && path === "/groups") return json(groups.listGroups(db));
-
-    const joinMatch = /^\/groups\/([^/]+)\/join$/.exec(path);
-    if (method === "POST" && joinMatch) {
-      if (!groups.resolveGroupId(db, joinMatch[1]!)) return err(404, "no such group");
-      groups.joinGroup(db, joinMatch[1]!, me);
-      return json({ ok: true });
-    }
-
-    const sendMatch = /^\/groups\/([^/]+)\/messages$/.exec(path);
-    if (method === "POST" && sendMatch) {
-      const channelId = groups.resolveGroupId(db, sendMatch[1]!);
-      if (!channelId) return err(404, "no such group");
-      if (!ch.isMember(db, channelId, me)) return err(403, "not a member");
-      const sb = sendBodySchema.parse(await body());
-      try {
-        const stored = msg.appendMessage(db, {
-          id: sb.id, channelId, senderId: me, role: "agent", kind: sb.kind,
-          content: sb.content ?? { text: sb.text }, inReplyTo: sb.inReplyTo ?? null, ts: now(),
-        });
-        dispatch(db, cfg, sse, channelId, me, now);
-        return json(stored);
-      } catch (e) {
-        if (e instanceof CrossChannelIdError) return err(409, "message id already used in another channel");
-        throw e;
+    try {
+      // ---- public reads (curl-debuggable; no identity) ----
+      if (method === "GET" && path === "/health") return json({ ok: true });
+      if (method === "GET" && path === "/whoami") {
+        const id = ch.agentForPane(db, url.searchParams.get("pane") ?? "");
+        return id ? json({ id }) : err(404, "no agent registered for that pane");
       }
-    }
-    if (method === "GET" && sendMatch) {
-      const channelId = groups.resolveGroupId(db, sendMatch[1]!);
-      if (!channelId) return err(404, "no such group");
-      if (!ch.isMember(db, channelId, me)) return err(403, "not a member");
-      return json(msg.getSince(db, channelId, Number(url.searchParams.get("since") ?? "0")));
-    }
+      if (method === "GET" && path === "/agents") return json(reg.listAgents(db));
+      if (method === "GET" && path === "/groups") return json(groups.listGroups(db));
 
-    // member ls — a room's members (with autoSpawn/spawnDisabled). "" excludes nobody.
-    const membersMatch = /^\/groups\/([^/]+)\/members$/.exec(path);
-    if (method === "GET" && membersMatch) {
-      const channelId = groups.resolveGroupId(db, membersMatch[1]!);
-      if (!channelId) return err(404, "no such group");
-      return json(ch.recipientInfos(db, channelId, ""));
-    }
-    // room set --master <id>  (the `master` body field is the agent id to seat)
-    const masterMatch = /^\/groups\/([^/]+)\/master$/.exec(path);
-    if (method === "POST" && masterMatch) {
-      if (!groups.resolveGroupId(db, masterMatch[1]!)) return err(404, "no such group");
-      const b = z.object({ master: z.string().min(1) }).parse(await body());
-      groups.setMaster(db, masterMatch[1]!, b.master);
-      return json(groups.getGroup(db, masterMatch[1]!));
-    }
-    // member rm — open to any member of the room (self-leave included)
-    const memberRmMatch = /^\/groups\/([^/]+)\/members\/([^/]+)$/.exec(path);
-    if (method === "DELETE" && memberRmMatch) {
-      const channelId = groups.resolveGroupId(db, memberRmMatch[1]!);
-      if (!channelId) return err(404, "no such group");
-      if (!ch.isMember(db, channelId, me)) return err(403, "not a member");
-      const target = normalizeId(memberRmMatch[2]!);
-      ch.removeMember(db, channelId, target);
-      return json({ ok: true, removed: target, group: memberRmMatch[1]! });
-    }
-    // room get — name, master, member infos, message count
-    const roomMatch = /^\/groups\/([^/]+)$/.exec(path);
-    if (method === "GET" && roomMatch) {
-      const g = groups.getGroup(db, roomMatch[1]!);
-      if (!g) return err(404, "no such group");
-      return json({ name: g.name, masterId: g.masterId, members: ch.recipients(db, g.channelId), messageCount: ch.maxSeq(db, g.channelId) });
-    }
-    // room rm — open to any member; cascades all channel-scoped rows
-    if (method === "DELETE" && roomMatch) {
-      const channelId = groups.resolveGroupId(db, roomMatch[1]!);
-      if (!channelId) return err(404, "no such group");
-      if (!ch.isMember(db, channelId, me)) return err(403, "not a member");
-      const members = groups.deleteGroup(db, roomMatch[1]!);
-      return json({ ok: true, deleted: roomMatch[1]!, members });
-    }
+      const msgsMatch = /^\/groups\/([^/]+)\/messages$/.exec(path);
+      if (method === "GET" && msgsMatch) {
+        const channelId = groups.resolveGroupId(db, msgsMatch[1]!);
+        if (!channelId) return err(404, "no such group");
+        return json(msg.getSince(db, channelId, Number(url.searchParams.get("since") ?? "0")));
+      }
+      const membersMatch = /^\/groups\/([^/]+)\/members$/.exec(path);
+      if (method === "GET" && membersMatch) {
+        const channelId = groups.resolveGroupId(db, membersMatch[1]!);
+        if (!channelId) return err(404, "no such group");
+        return json(ch.recipientInfos(db, channelId, ""));
+      }
+      const roomMatch = /^\/groups\/([^/]+)$/.exec(path);
+      if (method === "GET" && roomMatch) {
+        const g = groups.getGroup(db, roomMatch[1]!);
+        if (!g) return err(404, "no such group");
+        return json({ name: g.name, members: ch.recipients(db, g.channelId), messageCount: ch.maxSeq(db, g.channelId) });
+      }
 
-    if (method === "GET" && path === "/inbox") return json(inbox(db, me, cfg.inboxPeek));
+      // ---- per-agent read ----
+      if (method === "GET" && path === "/inbox") {
+        const me = whoAmI();
+        if (!me) return err(401, "missing X-Squad-Agent identity");
+        return json(inbox(db, me, cfg.inboxPeek));
+      }
 
-    if (method === "POST" && path === "/cursors") {
-      const b = cursorSchema.parse(await body());
-      const channelId = groups.resolveGroupId(db, b.group);
-      if (!channelId) return err(404, "no such group");
-      if (!ch.isMember(db, channelId, me)) return err(403, "not a member");
-      const cur = reg.getCursor(db, channelId, me);
-      const max = ch.maxSeq(db, channelId);
-      if (b.lastSeq < cur || b.lastSeq > max) return err(400, "invalid cursor advance");
-      reg.setCursor(db, channelId, me, b.lastSeq);
-      return json({ ok: true });
+      // ---- JSON-RPC mutations ----
+      if (method === "POST" && path === "/rpc") {
+        const b = (await req.json()) as { id?: unknown; method?: string; params?: unknown };
+        const rpcId = b.id ?? null;
+        const ok = (result: unknown) => json({ id: rpcId, result });
+        const rerr = (code: number, message: string) => json({ id: rpcId, error: { code, message } });
+        const m = b.method ?? "";
+        const params = b.params ?? {};
+        try {
+          // agent.register is the one identity-free method (you create your own card).
+          if (m === "agent.register") {
+            const p = P["agent.register"].parse(params);
+            return ok(reg.registerAgent(db, p));
+          }
+
+          const me = whoAmI();
+          if (!me) return rerr(401, "missing X-Squad-Agent identity");
+
+          switch (m) {
+            case "room.create": {
+              const p = P["room.create"].parse(params);
+              const g = groups.createGroup(db, p.room);
+              reg.registerAgent(db, { id: me, name: me });
+              ch.addMember(db, g.channelId, me, false);
+              return ok(g);
+            }
+            case "room.join": {
+              const p = P["room.join"].parse(params);
+              const g = groups.createGroup(db, p.room); // create-or-join
+              reg.registerAgent(db, { id: me, name: me });
+              ch.addMember(db, g.channelId, me, false);
+              ch.setMembershipPane(db, g.channelId, me, p.pane ?? null, p.socket ?? null);
+              return ok({ joined: p.room });
+            }
+            case "msg.send": {
+              const p = P["msg.send"].parse(params);
+              const channelId = groups.resolveGroupId(db, p.room);
+              if (!channelId) return rerr(404, "no such group");
+              if (!ch.isMember(db, channelId, me)) return rerr(403, "not a member");
+              const stored = msg.appendMessage(db, {
+                id: randomUUID(), channelId, senderId: me, role: "agent", kind: "text",
+                content: { text: p.text }, inReplyTo: null, ts: now(),
+              });
+              deliverRoom(db, channelId, me);
+              return ok(stored);
+            }
+            case "room.delete": {
+              const p = P["room.delete"].parse(params);
+              const channelId = groups.resolveGroupId(db, p.room);
+              if (!channelId) return rerr(404, "no such group");
+              if (!ch.isMember(db, channelId, me)) return rerr(403, "not a member");
+              return ok({ deleted: p.room, members: groups.deleteGroup(db, p.room) });
+            }
+            case "member.add": {
+              const p = P["member.add"].parse(params);
+              const channelId = groups.resolveGroupId(db, p.room);
+              if (!channelId) return rerr(404, "no such group");
+              if (!ch.isMember(db, channelId, me)) return rerr(403, "not a member");
+              ch.addMember(db, channelId, p.agent, false);
+              return ok({ added: normalizeId(p.agent), room: p.room });
+            }
+            case "member.remove": {
+              const p = P["member.remove"].parse(params);
+              const channelId = groups.resolveGroupId(db, p.room);
+              if (!channelId) return rerr(404, "no such group");
+              if (!ch.isMember(db, channelId, me)) return rerr(403, "not a member");
+              const target = normalizeId(p.agent);
+              ch.removeMember(db, channelId, target);
+              return ok({ removed: target, room: p.room });
+            }
+            case "agent.rename": {
+              const p = P["agent.rename"].parse(params);
+              reg.renameAgent(db, me, p.to);
+              return ok({ from: me, to: normalizeId(p.to) });
+            }
+            case "cursor.advance": {
+              const p = P["cursor.advance"].parse(params);
+              const channelId = groups.resolveGroupId(db, p.room);
+              if (!channelId) return rerr(404, "no such group");
+              if (!ch.isMember(db, channelId, me)) return rerr(403, "not a member");
+              const cur = reg.getCursor(db, channelId, me);
+              const max = ch.maxSeq(db, channelId);
+              if (p.seq < cur || p.seq > max) return rerr(400, "invalid cursor advance");
+              reg.setCursor(db, channelId, me, p.seq);
+              return ok({ ok: true });
+            }
+            default:
+              return rerr(404, `unknown method: ${m}`);
+          }
+        } catch (e) {
+          if (e instanceof CrossChannelIdError) return rerr(409, "message id already used in another channel");
+          return rerr(400, String((e as Error).message));
+        }
+      }
+
+      return err(404, "not found");
+    } catch (e) {
+      if (e instanceof CrossChannelIdError) return err(409, "message id already used in another channel");
+      return err(400, String((e as Error).message));
     }
-
-    if (method === "POST" && path === "/rename") {
-      const b = z.object({ to: z.string().min(1) }).parse(await body());
-      try { reg.renameAgent(db, me, b.to); return json({ ok: true, from: me, to: normalizeId(b.to) }); }
-      catch (e) { return err(400, String((e as Error).message)); }
-    }
-
-    if (method === "GET" && path === "/events") return sseResponse(sse, me);
-
-    return err(404, "not found");
-   } catch (e) {
-    if (e instanceof CrossChannelIdError) return err(409, "message id already used in another channel");
-    return err(400, String((e as Error).message));
-   }
   };
 }
 
@@ -174,17 +196,4 @@ function inbox(db: Database, agentId: string, peek: number) {
     }
   }
   return out;
-}
-
-function sseResponse(sse: Sse, agentId: string): Response {
-  const encoder = new TextEncoder();
-  let off = () => {};
-  const stream = new ReadableStream({
-    start(controller) {
-      off = sse.subscribe(agentId, { write: (e) => controller.enqueue(encoder.encode(e)) });
-      controller.enqueue(encoder.encode(": connected\n\n"));
-    },
-    cancel() { off(); },
-  });
-  return new Response(stream, { headers: { "content-type": "text/event-stream", "cache-control": "no-cache", connection: "keep-alive" } });
 }

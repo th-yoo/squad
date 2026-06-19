@@ -1,40 +1,38 @@
 import { test, expect } from "bun:test";
-import { openDb } from "../src/db.ts";
+import { freshDb } from "./helpers.ts";
 import * as reg from "../src/registry.ts";
 import * as groups from "../src/groups.ts";
-import { buildApp } from "../src/http.ts";
-import { Sse } from "../src/sse.ts";
+import { addMember } from "../src/channels.ts";
 
-const cfg: any = { workdirRoot: "/", allowedTools: ["Read"], envDenylist: ["PATH"], turnBudget: 10 };
-const card = (id: string) => ({ id, name: id, spawn: { mode: "resumable" as const, cwd: "/" }, autoSpawn: false });
+test("renameAgent rewrites the id across agents, memberships, cursors, delivered", () => {
+  const db = freshDb();
+  reg.registerAgent(db, { id: "boss", name: "boss" });
+  const ch = groups.createGroup(db, "ops").channelId;
+  addMember(db, ch, "boss", false);
+  reg.setCursor(db, ch, "boss", 3);
+  reg.setDelivered(db, ch, "boss", 4);
 
-test("renameAgent rewrites the id across agents, memberships, master, cursors", () => {
-  const db = openDb(":memory:");
-  reg.registerAgent(db, cfg, card("boss"));
-  groups.createGroup(db, cfg, "ops", "boss");        // boss = master + member
-  reg.setCursor(db, "group_ops", "boss", 0);
   reg.renameAgent(db, "boss", "main-ct");
+
   expect(reg.getAgent(db, "boss")).toBeNull();
-  expect(reg.getAgent(db, "main-ct")).not.toBeNull();
-  expect(reg.getAgent(db, "main-ct")!.card.id).toBe("main-ct");          // card_json patched too
-  expect(groups.listGroups(db)).toEqual([{ name: "ops", masterId: "main-ct", members: ["main-ct"] }]);
+  const renamed = reg.getAgent(db, "main-ct")!;
+  expect(renamed).not.toBeNull();
+  expect(renamed.card.id).toBe("main-ct"); // card_json patched too
+  expect(renamed.card.name).toBe("main-ct"); // name == old id is patched too
+
+  // membership moved
+  expect(groups.listGroups(db)).toEqual([{ name: "ops", members: ["main-ct"] }]);
+  // cursor + delivered moved
+  expect(reg.getCursor(db, ch, "main-ct")).toBe(3);
+  expect(reg.getDelivered(db, ch, "main-ct")).toBe(4);
+  expect(reg.getCursor(db, ch, "boss")).toBe(0);
+  expect(reg.getDelivered(db, ch, "boss")).toBe(0);
 });
 
 test("renameAgent rejects a collision and a missing agent", () => {
-  const db = openDb(":memory:");
-  reg.registerAgent(db, cfg, card("boss"));
-  reg.registerAgent(db, cfg, card("taken"));
-  expect(() => reg.renameAgent(db, "boss", "taken")).toThrow();    // newId exists
+  const db = freshDb();
+  reg.registerAgent(db, { id: "boss", name: "boss" });
+  reg.registerAgent(db, { id: "taken", name: "taken" });
+  expect(() => reg.renameAgent(db, "boss", "taken")).toThrow(); // newId exists
   expect(() => reg.renameAgent(db, "ghost", "main-ct")).toThrow(); // oldId missing
-});
-
-test("POST /rename renames the calling agent", async () => {
-  const db = openDb(":memory:");
-  const app = buildApp({ db, cfg: { ...cfg, inboxPeek: 5 } as any, sse: new Sse(), now: () => 1 });
-  await app(new Request("http://x/agents", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(card("boss")) }));
-  const res = await app(new Request("http://x/rename", { method: "POST", headers: { "content-type": "application/json", "x-squad-agent": "boss" }, body: JSON.stringify({ to: "main-ct" }) }));
-  expect(res.ok).toBe(true);
-  expect(await res.json()).toEqual({ ok: true, from: "boss", to: "main-ct" });
-  expect(reg.getAgent(db, "boss")).toBeNull();
-  expect(reg.getAgent(db, "main-ct")).not.toBeNull();
 });
