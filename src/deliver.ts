@@ -29,13 +29,20 @@ function groupNameOf(db: Database, channelId: string): string {
   return db.query<{ group_name: string }, [string]>("SELECT group_name FROM channels WHERE id=?").get(channelId)?.group_name ?? channelId;
 }
 
-function fmt(room: string, feed: Message[]): string {
+function fmt(room: string, feed: Message[], me: string): string {
   const flat = (s: unknown) => String(s).replace(/\s*\n\s*/g, " ").trim();
   const line = (m: Message) => {
     const who = m.to?.length ? `${m.senderId}→${m.to.join(",")}` : m.senderId; // mark a scoped (--to) message
     return `${who}: ${flat((m.content as any)?.text ?? JSON.stringify(m.content))}`;
   };
-  const hint = `(reply: squad msg send ${room} "…")`;
+  // Smart reply-hint: if the latest message was scoped (--to), suggest replying back to the same
+  // thread (sender + other recipients, minus me) so a directed exchange stays directed — instead of
+  // the agent broadcasting its reply to the whole room. Broadcast messages keep a broadcast hint.
+  const last = feed[feed.length - 1]!;
+  const audience = last.to?.length ? [...new Set([last.senderId, ...last.to])].filter((id) => id !== me) : [];
+  const hint = audience.length
+    ? `(reply: squad msg send ${room} "…" --to ${audience.join(",")})`
+    : `(reply: squad msg send ${room} "…")`;
   return feed.length === 1
     ? `[squad #${room}] ${line(feed[0]!)}  ${hint}`
     : `[squad #${room}] ${feed.length} new — ${feed.map(line).join(" ¶ ")}  ${hint}`;
@@ -64,7 +71,7 @@ export function deliverRoom(
     const overdue = (now() - visible[0]!.ts) > DEADLINE_MS;
     if (!overdue && !inj.ready()) continue;                              // busy/dirty & not overdue → defer to the flush loop
     const feed = visible.slice(0, FEED_CAP);
-    inj.inject(fmt(room, feed));
+    inj.inject(fmt(room, feed, m.agentId));
     setDelivered(db, channelId, m.agentId, feed.length === visible.length ? top : feed[feed.length - 1]!.seq);
   }
 }
