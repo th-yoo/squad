@@ -5,7 +5,6 @@ import * as ch from "./channels.ts";
 import * as groups from "./groups.ts";
 import * as msg from "./messages.ts";
 import { CrossChannelIdError } from "./messages.ts";
-import { resolveAgent } from "./auth.ts";
 import { deliverRoom } from "./deliver.ts";
 import { normalizeId } from "./types.ts";
 import { z } from "zod";
@@ -16,6 +15,11 @@ export interface AppDeps { db: Database; cfg: AppCfg; now?: () => number; }
 const json = (data: unknown, status = 200) =>
   new Response(JSON.stringify(data), { status, headers: { "content-type": "application/json" } });
 const err = (status: number, message: string) => json({ error: message }, status);
+// self-asserted identity (localhost trust), normalized to match stored ids; null if absent/invalid.
+const identity = (raw: string | null | undefined): string | null => {
+  if (!raw) return null;
+  try { return normalizeId(raw); } catch { return null; }
+};
 
 // JSON-RPC param schemas (mutations go through POST /rpc).
 const P = {
@@ -26,7 +30,7 @@ const P = {
   "room.delete": z.object({ room: z.string().min(1) }),
   "member.add": z.object({ room: z.string().min(1), agent: z.string().min(1) }),
   "member.remove": z.object({ room: z.string().min(1), agent: z.string().min(1) }),
-  "msg.send": z.object({ room: z.string().min(1), text: z.string() }),
+  "msg.send": z.object({ room: z.string().min(1), text: z.string(), to: z.array(z.string()).optional() }),
   "cursor.advance": z.object({ room: z.string().min(1), seq: z.number().int().nonnegative() }),
 };
 
@@ -38,12 +42,6 @@ export function buildApp(deps: AppDeps): (req: Request) => Promise<Response> {
     const url = new URL(req.url);
     const path = url.pathname;
     const method = req.method;
-    // self-asserted identity (trusted on localhost); normalized so it matches stored ids.
-    const whoAmI = (): string | null => {
-      const raw = resolveAgent(req.headers);
-      if (!raw) return null;
-      try { return normalizeId(raw); } catch { return null; }
-    };
 
     try {
       // ---- public reads (curl-debuggable; no identity) ----
@@ -76,8 +74,8 @@ export function buildApp(deps: AppDeps): (req: Request) => Promise<Response> {
 
       // ---- per-agent read ----
       if (method === "GET" && path === "/inbox") {
-        const me = whoAmI();
-        if (!me) return err(401, "missing X-Squad-Agent identity");
+        const me = identity(url.searchParams.get("agent"));
+        if (!me) return err(401, "missing ?agent= identity");
         return json(inbox(db, me, cfg.inboxPeek));
       }
 
@@ -96,8 +94,8 @@ export function buildApp(deps: AppDeps): (req: Request) => Promise<Response> {
             return ok(reg.registerAgent(db, p));
           }
 
-          const me = whoAmI();
-          if (!me) return rerr(401, "missing X-Squad-Agent identity");
+          const me = identity((params as { as?: string }).as);
+          if (!me) return rerr(401, "missing 'as' identity");
 
           switch (m) {
             case "room.create": {
@@ -122,7 +120,7 @@ export function buildApp(deps: AppDeps): (req: Request) => Promise<Response> {
               if (!ch.isMember(db, channelId, me)) return rerr(403, "not a member");
               const stored = msg.appendMessage(db, {
                 id: randomUUID(), channelId, senderId: me, role: "agent", kind: "text",
-                content: { text: p.text }, inReplyTo: null, ts: now(),
+                content: { text: p.text }, inReplyTo: null, to: p.to, ts: now(),
               });
               deliverRoom(db, channelId, me);
               return ok(stored);

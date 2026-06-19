@@ -28,7 +28,7 @@ function migrate(db: Database): void {
     CREATE TABLE IF NOT EXISTS messages (
       id TEXT PRIMARY KEY, channel_id TEXT NOT NULL, seq INTEGER NOT NULL,
       sender_id TEXT NOT NULL, role TEXT NOT NULL, kind TEXT NOT NULL,
-      content_json TEXT NOT NULL, in_reply_to TEXT, ts INTEGER NOT NULL,
+      content_json TEXT NOT NULL, in_reply_to TEXT, to_json TEXT, ts INTEGER NOT NULL,
       UNIQUE (channel_id, seq)
     );
     CREATE INDEX IF NOT EXISTS msg_chan_seq ON messages (channel_id, seq);
@@ -41,4 +41,6 @@ function migrate(db: Database): void {
       PRIMARY KEY (channel_id, agent_id)
     );
   `);
+  // Idempotent upgrade for a pre-existing messages table (SQLite has no ADD COLUMN IF NOT EXISTS).
+  try { db.exec("ALTER TABLE messages ADD COLUMN to_json TEXT"); } catch { /* column already exists */ }
 }

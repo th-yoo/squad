@@ -5,11 +5,13 @@ export type Kind = "text" | "task" | "result" | "event";
 
 export interface Message {
   id: string; channelId: string; seq: number; senderId: string; ts: number;
-  role: Role; kind: Kind; content: unknown; inReplyTo: string | null; meta?: unknown;
+  role: Role; kind: Kind; content: unknown; inReplyTo: string | null;
+  to?: string[] | null; meta?: unknown;
 }
 export interface NewMessage {
   id: string; channelId: string; senderId: string;
   role: Role; kind: Kind; content: unknown; inReplyTo?: string | null; ts: number;
+  to?: string[]; // optional recipient subset; absent/empty = broadcast to the whole room
 }
 
 export interface AgentCard { id: string; name: string; description?: string; }

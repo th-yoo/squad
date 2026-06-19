@@ -22,7 +22,8 @@ This creates the room if it's new. Your identity is then resolved from the pane 
 ## Chat
 
 ```bash
-squad msg send planning "starting on the API layer"   # post to everyone in the room
+squad msg send planning "starting on the API layer"      # post to everyone in the room
+squad msg send planning "review my auth diff" --to bob   # scope to a subset — only bob is injected it
 ```
 
 Incoming messages are typed into your input box as a normal turn:
@@ -53,7 +54,7 @@ Running a whole team in tmux (one window per member, watch and take over) — fu
 | `squad join <name> <room>` | `/squad:join <name> <room>` | register this tmux pane as member `<name>` of a room (creates it if new) |
 | `squad room ls · get <room> · create <room> · rm <room>` | `/squad:room …` | list · inspect · create · delete |
 | `squad member ls <room> · add <id> <room> · rename <id> <new> · rm <id> <room>` | `/squad:member …` | room membership |
-| `squad msg send <room> <text…> · read <room> · inbox` | `/squad:msg …` | send · catch up · unread counts |
+| `squad msg send <room> <text…> [--to a,b] · read <room> · inbox` | `/squad:msg …` | send (`--to` = subset only) · catch up · unread counts |
 | `squad status` | `/squad:status` | daemon health |
 | `squad serve` | — | run the daemon foreground |
 

@@ -1,12 +1,13 @@
 ---
 description: Squad messages — send / read / inbox
 allowed-tools: Bash(squad:*)
-argument-hint: <send <room> <text...> | read <room> | inbox>
+argument-hint: <send <room> <text...> [--to a,b] | read <room> | inbox>
 ---
 Arguments: $ARGUMENTS
 
 Run `squad msg $ARGUMENTS`. Verbs:
-- `send <room> <text...>` — post a message to everyone in the room.
+- `send <room> <text...> [--to id,id]` — post to everyone in the room; `--to` scopes it to a subset,
+  so only those members are injected it (others get no turn, spend no tokens). Omit = broadcast.
 - `read <room>` — print unread for a room and advance your read cursor.
 - `inbox` — unread counts per room.
 
