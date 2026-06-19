@@ -138,20 +138,25 @@ squad msg read planning           # (in a member pane) print backlog + advance t
 ### Technology & data variations
 - **Identity:** resolved per command from `$TMUX_PANE` via `GET /whoami?pane=` (shell env doesn't
   survive between an agent's separate Bash calls); override with `--as <id>` / `$SQUAD_AGENT_ID`.
-- **Transport:** mutations → one JSON-RPC `POST /rpc`; reads → plain GET.
+- **Transport:** mutations → one JSON-RPC `POST /rpc` (sender id rides in `params.as` — no header);
+  reads → plain GET (`/inbox` takes `?agent=<id>`).
 - **Delivery primitive:** `tmux send-keys -l <text>` then `Enter`, scoped to the member's socket
   (`tmux -S <socket>`; default `/tmp/tmux-<uid>/default`).
 - **Idle detection:** the Claude TUI prompt `❯` with an empty box = idle; footer "esc to interrupt" = busy.
 
 **Wire level** — what the CLI sends under the hood; handy for debugging with `curl`:
 ```bash
-# mutations → JSON-RPC POST /rpc  (identity = the X-Squad-Agent header)
-curl -s localhost:4319/rpc -H 'X-Squad-Agent: a1' -H 'content-type: application/json' \
-  -d '{"id":1,"method":"room.join","params":{"room":"planning","pane":"%3","socket":"/tmp/tmux-1000/default"}}'
-curl -s localhost:4319/rpc -H 'X-Squad-Agent: a1' -H 'content-type: application/json' \
-  -d '{"id":1,"method":"msg.send","params":{"room":"planning","text":"hi a2"}}'
-# reads → plain GET
+# mutations → JSON-RPC POST /rpc  (sender id rides in params as `as`; no header)
+curl -s localhost:4319/rpc -H 'content-type: application/json' \
+  -d '{"id":1,"method":"room.join","params":{"as":"a1","room":"planning","pane":"%3","socket":"/tmp/tmux-1000/default"}}'
+curl -s localhost:4319/rpc -H 'content-type: application/json' \
+  -d '{"id":1,"method":"msg.send","params":{"as":"a1","room":"planning","text":"hi a2"}}'
+# scope a message to a subset — others are never injected it (no turn, no tokens):
+curl -s localhost:4319/rpc -H 'content-type: application/json' \
+  -d '{"id":1,"method":"msg.send","params":{"as":"a1","room":"planning","text":"just for a2","to":["a2"]}}'
+# reads → plain GET (identity for /inbox is ?agent=)
 curl -s localhost:4319/groups/planning            # {name, members, messageCount}
+curl -s 'localhost:4319/inbox?agent=a1'           # a1's unread per room
 curl -s 'localhost:4319/whoami?pane=%3'           # {"id":"a1"}  ← how the CLI resolves its own id
 ```
 

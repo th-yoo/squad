@@ -5,18 +5,19 @@ import { buildApp } from "../src/http.ts";
 function harness() {
   const db = freshDb();
   const app = buildApp({ db, cfg: { inboxPeek: 20 }, now: () => 1 });
-  const req = (method: string, path: string, as: string, body?: unknown) =>
+  // GET reads need no identity; `as` is accepted for call-site readability but unused.
+  const req = (method: string, path: string, _as: string, body?: unknown) =>
     app(new Request("http://x" + path, {
       method,
-      headers: { "X-Squad-Agent": as, "content-type": "application/json" },
+      headers: { "content-type": "application/json" },
       body: body === undefined ? undefined : JSON.stringify(body),
     }));
-  // JSON-RPC mutation helper (identity via header).
-  const rpc = (as: string, method: string, params?: unknown) =>
+  // JSON-RPC mutation helper (identity goes inside params.as).
+  const rpc = (as: string, method: string, params?: Record<string, unknown>) =>
     app(new Request("http://x/rpc", {
       method: "POST",
-      headers: { "X-Squad-Agent": as, "content-type": "application/json" },
-      body: JSON.stringify({ id: 1, method, params: params ?? {} }),
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ id: 1, method, params: { as, ...(params ?? {}) } }),
     }));
   const reg = (id: string) =>
     app(new Request("http://x/rpc", {

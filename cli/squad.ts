@@ -34,13 +34,13 @@ export async function main(
     return _me;
   };
 
-  const get = (path: string, ident?: string): Promise<Response> =>
-    fetchImpl(new Request(base + path, { headers: ident ? { "X-Squad-Agent": ident } : {} }));
-  const rpc = (method: string, params: unknown, ident: string): Promise<Response> =>
+  const get = (path: string): Promise<Response> => fetchImpl(new Request(base + path));
+  // identity rides in the JSON-RPC params as `as` (no header).
+  const rpc = (method: string, params: Record<string, unknown>, ident: string): Promise<Response> =>
     fetchImpl(new Request(`${base}/rpc`, {
       method: "POST",
-      headers: { "X-Squad-Agent": ident, "content-type": "application/json" },
-      body: JSON.stringify({ id: 1, method, params }),
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ id: 1, method, params: { ...params, as: ident } }),
     }));
 
   const dumpGet = async (r: Response): Promise<CliResult> => ({ code: r.ok ? 0 : 1, out: (await r.text()).trim() });
@@ -107,14 +107,15 @@ export async function main(
     const room = positional[2];
     const meId = await me();
     if (verb === "send") {
-      if (!room) return { code: 1, out: "usage: squad msg send <room> <text...>" };
+      if (!room) return { code: 1, out: "usage: squad msg send <room> <text...> [--to a,b]" };
       if (!meId) return noId;
-      return dumpRpc(await rpc("msg.send", { room, text: positional.slice(3).join(" ") }, meId));
+      const to = flags.to ? flags.to.split(",").map((s) => s.trim()).filter(Boolean) : undefined;
+      return dumpRpc(await rpc("msg.send", { room, text: positional.slice(3).join(" "), to }, meId));
     }
     if (verb === "read") {
       if (!room) return { code: 1, out: "usage: squad msg read <room>" };
       if (!meId) return noId;
-      const inbox = await (await get("/inbox", meId)).json() as any[];
+      const inbox = await (await get(`/inbox?agent=${encodeURIComponent(meId)}`)).json() as any[];
       const e = inbox.find((x) => x.group === room);
       if (!e) {
         const probe = await get(`/groups/${room}/messages?since=0`);
@@ -125,7 +126,7 @@ export async function main(
       await rpc("cursor.advance", { room, seq: e.latestSeq }, meId);
       return { code: 0, out: all.trim() };
     }
-    if (verb === "inbox") { if (!meId) return noId; return dumpGet(await get("/inbox", meId)); }
+    if (verb === "inbox") { if (!meId) return noId; return dumpGet(await get(`/inbox?agent=${encodeURIComponent(meId)}`)); }
     return { code: 1, out: `unknown: squad msg ${verb ?? ""}` };
   }
 

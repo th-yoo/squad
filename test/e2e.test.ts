@@ -9,19 +9,23 @@ import { buildApp } from "../src/http.ts";
 
 const app = () => buildApp({ db: freshDb(), cfg: { inboxPeek: 20 }, now: () => 1 });
 
-const R = (method: string, path: string, as: string | null, body?: unknown) =>
+const R = (method: string, path: string, body?: unknown) =>
   new Request("http://x" + path, {
     method,
-    headers: { ...(as ? { "X-Squad-Agent": as } : {}), "content-type": "application/json" },
+    headers: { "content-type": "application/json" },
     body: body === undefined ? undefined : JSON.stringify(body),
   });
 
-const rpc = async (handle: any, as: string | null, method: string, params?: unknown) => {
-  const res = await handle(R("POST", "/rpc", as, { id: 1, method, params: params ?? {} }));
+// identity now lives inside params.as (null identity → omitted, drives the 401/403 paths).
+const rpc = async (handle: any, as: string | null, method: string, params?: Record<string, unknown>) => {
+  const p = { ...(as ? { as } : {}), ...(params ?? {}) };
+  const res = await handle(R("POST", "/rpc", { id: 1, method, params: p }));
   return res.json() as Promise<any>;
 };
+// GET reads need no identity, except /inbox which takes ?agent=<id>.
 const getJson = async (handle: any, path: string, as: string | null = null) => {
-  const res = await handle(R("GET", path, as));
+  const full = as ? path + (path.includes("?") ? "&" : "?") + "agent=" + encodeURIComponent(as) : path;
+  const res = await handle(R("GET", full));
   return { ok: res.ok, body: await res.json() as any };
 };
 

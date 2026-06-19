@@ -151,6 +151,44 @@ test("--as overrides identity for a send", async () => {
   expect(ib[0].peek[0].senderId).toBe("w");
 });
 
+test("msg send --to a,b puts the recipient subset (and caller) in the RPC params", async () => {
+  const db = freshDb();
+  const app = buildApp({ db, cfg: { inboxPeek: 20 }, now: () => 1 });
+  // capture the outbound /rpc body by wrapping the in-process app as fetchImpl.
+  const sent: any[] = [];
+  const spy = async (req: Request): Promise<Response> => {
+    if (req.method === "POST" && new URL(req.url).pathname === "/rpc") {
+      sent.push(JSON.parse(await req.clone().text()));
+    }
+    return app(req);
+  };
+  const r = await main(["msg", "send", "r", "hi", "there", "--to", "a,b"],
+    { SQUAD_SERVER_URL: "http://x", SQUAD_AGENT_ID: "boss" }, spy);
+  // the send RPC need not succeed (no such room) — we only assert what went on the wire.
+  const send = sent.find((b) => b.method === "msg.send")!;
+  expect(send).toBeDefined();
+  expect(send.params.to).toEqual(["a", "b"]);
+  expect(send.params.as).toBe("boss");
+  expect(send.params.text).toBe("hi there");
+  void r;
+});
+
+test("msg send --to trims whitespace around comma-separated recipients", async () => {
+  const db = freshDb();
+  const app = buildApp({ db, cfg: { inboxPeek: 20 }, now: () => 1 });
+  const sent: any[] = [];
+  const spy = async (req: Request): Promise<Response> => {
+    if (req.method === "POST" && new URL(req.url).pathname === "/rpc") {
+      sent.push(JSON.parse(await req.clone().text()));
+    }
+    return app(req);
+  };
+  await main(["msg", "send", "r", "hi", "--to", "a, b"],
+    { SQUAD_SERVER_URL: "http://x", SQUAD_AGENT_ID: "boss" }, spy);
+  const send = sent.find((b) => b.method === "msg.send")!;
+  expect(send.params.to).toEqual(["a", "b"]); // " b" trimmed to "b"
+});
+
 test("msg send by a non-member → code 1 (server rejects)", async () => {
   const { run } = harness();
   await run(["room", "create", "team"], "boss");

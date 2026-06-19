@@ -27,8 +27,12 @@ in this pane — you don't repeat `<name>`.
 ## Sending
 
 ```bash
-squad msg send <room> "text"      # post a message to everyone in the room
+squad msg send <room> "text"              # post to everyone in the room
+squad msg send <room> "text" --to a,b     # scope to a subset — only a,b are injected it
 ```
+
+Prefer `--to <ids>` when a message only concerns some members: those not listed are **never injected
+it**, so they spend no turn, no tokens, and keep their context clean. Omit `--to` for room-wide news.
 
 ## Receiving
 

@@ -50,6 +50,18 @@ test("unreadFrom returns seq>since AND excludes the agent's own messages", () =>
   expect(unread.map((m) => m.id)).toEqual(["m1", "m3"]);
 });
 
+test("unreadFrom honors the --to recipient subset (scoped to listed agents; broadcast to all)", () => {
+  const db = openDb(":memory:"); room(db);
+  // a scoped message from x to ONLY a (seq 1), then a broadcast from x (seq 2, `to` absent).
+  msg.appendMessage(db, { ...nm("scoped", "x"), to: ["a"] });
+  msg.appendMessage(db, nm("bcast", "x"));
+
+  // recipient a (not the sender) sees both the scoped message and the broadcast.
+  expect(msg.unreadFrom(db, "c", "a", 0).map((m) => m.id)).toEqual(["scoped", "bcast"]);
+  // non-recipient b sees ONLY the broadcast — the scoped message is filtered out.
+  expect(msg.unreadFrom(db, "c", "b", 0).map((m) => m.id)).toEqual(["bcast"]);
+});
+
 test("getSince returns all messages with seq > since", () => {
   const db = openDb(":memory:"); room(db);
   msg.appendMessage(db, nm("m1", "a"));

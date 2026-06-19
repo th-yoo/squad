@@ -69,7 +69,10 @@ function groupNameOf(db: Database, channelId: string): string {
 
 function fmt(room: string, feed: Message[]): string {
   const flat = (s: unknown) => String(s).replace(/\s*\n\s*/g, " ").trim();
-  const line = (m: Message) => `${m.senderId}: ${flat((m.content as any)?.text ?? JSON.stringify(m.content))}`;
+  const line = (m: Message) => {
+    const who = m.to?.length ? `${m.senderId}→${m.to.join(",")}` : m.senderId; // mark a scoped (--to) message
+    return `${who}: ${flat((m.content as any)?.text ?? JSON.stringify(m.content))}`;
+  };
   const hint = `(reply: squad msg send ${room} "…")`;
   return feed.length === 1
     ? `[squad #${room}] ${line(feed[0]!)}  ${hint}`
@@ -86,14 +89,17 @@ export function deliverRoom(db: Database, channelId: string, senderId: string, r
   const room = groupNameOf(db, channelId);
   for (const m of ch.recipientInfos(db, channelId, senderId)) {
     if (m.status !== "online" || !m.pane) continue;
-    if (getDelivered(db, channelId, m.agentId) >= top) continue;          // caught up — no capture
+    const d = getDelivered(db, channelId, m.agentId);
+    if (d >= top) continue;                                              // caught up — no query/capture
+    const visible = msg.unreadFrom(db, channelId, m.agentId, d);         // visibility-filtered (--to)
+    if (visible.length === 0) { setDelivered(db, channelId, m.agentId, top); continue; } // invisible tail → skip + advance (no capture, no spin)
     if (!paneAlive(run, m.socket, m.pane)) { ch.markPaneOffline(db, m.pane); continue; }
-    if (!paneIsIdleAndEmpty(run, m.socket, m.pane)) continue;             // busy/typing → leave for flush
-    const feed = msg.unreadFrom(db, channelId, m.agentId, getDelivered(db, channelId, m.agentId)).slice(0, FEED_CAP);
-    if (feed.length === 0) continue;
-    if (!paneIsIdleAndEmpty(run, m.socket, m.pane)) continue;             // re-capture guard (shrink TOCTOU)
+    if (!paneIsIdleAndEmpty(run, m.socket, m.pane)) continue;            // busy/typing → defer (retry on flush)
+    const feed = visible.slice(0, FEED_CAP);
+    if (!paneIsIdleAndEmpty(run, m.socket, m.pane)) continue;            // re-capture guard (shrink TOCTOU)
     inject(run, m.socket, m.pane, fmt(room, feed));
-    setDelivered(db, channelId, m.agentId, feed[feed.length - 1]!.seq);  // advance only to what we injected
+    // covered all visible → advance to top (skips any invisible tail too); else to the last injected seq
+    setDelivered(db, channelId, m.agentId, feed.length === visible.length ? top : feed[feed.length - 1]!.seq);
   }
 }
 

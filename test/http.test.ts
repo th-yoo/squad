@@ -8,16 +8,20 @@ function makeApp() {
   return { db, app };
 }
 
-// req helper: identity via X-Squad-Agent header
-const R = (method: string, path: string, as: string | null, body?: unknown) =>
+// raw request helper (identity is NOT a header anymore — it lives in the body/query)
+const R = (method: string, path: string, body?: unknown) =>
   new Request("http://x" + path, {
-    method, headers: { ...(as ? { "X-Squad-Agent": as } : {}), "content-type": "application/json" },
+    method, headers: { "content-type": "application/json" },
     body: body === undefined ? undefined : JSON.stringify(body),
   });
 
-// JSON-RPC mutation helper.
+// JSON-RPC mutation helper: identity travels inside params.as (null/blank → omit it).
 const rpc = (app: any, as: string | null, method: string, params?: unknown) =>
-  app(R("POST", "/rpc", as, { id: 1, method, params: params ?? {} }));
+  app(R("POST", "/rpc", { id: 1, method, params: { ...(params ?? {}), ...(as ? { as } : {}) } }));
+
+// inbox read helper: identity is the ?agent= query param (null → omit it).
+const inbox = (app: any, as: string | null) =>
+  app(R("GET", "/inbox" + (as ? "?agent=" + encodeURIComponent(as) : "")));
 
 async function register(app: any, id: string) {
   return rpc(app, null, "agent.register", { id, name: id });
@@ -43,7 +47,7 @@ test("room.create then a member joins; send to the room is stored (pure bus)", a
   const sbody = await send.json() as any;
   expect(sbody.error).toBeUndefined();
   expect(sbody.result.content.text).toBe("do it");          // stored message returned
-  const ib = await (await app(R("GET", "/inbox", "w"))).json() as any[];
+  const ib = await (await inbox(app, "w")).json() as any[];
   expect(ib[0].group).toBe("team"); expect(ib[0].unread).toBe(1);  // w reads it later
 });
 
@@ -58,7 +62,7 @@ test("non-member cannot send to a group (error 403)", async () => {
   expect(body.error.code).toBe(403);
 });
 
-test("msg.send requires identity header (error 401 without it)", async () => {
+test("msg.send requires identity (error 401 without params.as)", async () => {
   const { app } = makeApp();
   await register(app, "boss");
   await rpc(app, "boss", "room.create", { room: "team" });
@@ -75,7 +79,7 @@ test("inbox reports unread by group name; cursor.advance validated", async () =>
   await rpc(app, "boss", "room.create", { room: "team" });
   await rpc(app, "w", "room.join", { room: "team" });
   await rpc(app, "boss", "msg.send", { room: "team", text: "hello" }); // seq 1
-  const ib = await (await app(R("GET", "/inbox", "w"))).json() as any[];
+  const ib = await (await inbox(app, "w")).json() as any[];
   expect(ib[0].group).toBe("team");
   expect(ib[0].unread).toBe(1);
   const phantom = await rpc(app, "w", "cursor.advance", { room: "team", seq: 9 });
@@ -88,13 +92,13 @@ test("GET /groups lists groups with members", async () => {
   const { app } = makeApp();
   await register(app, "boss");
   await rpc(app, "boss", "room.create", { room: "team" });
-  const list = await (await app(R("GET", "/groups", null))).json();
+  const list = await (await app(R("GET", "/groups"))).json();
   expect(list).toEqual([{ name: "team", members: ["boss"] }]);
 });
 
 test("GET /health is open (no identity)", async () => {
   const { app } = makeApp();
-  expect((await app(R("GET", "/health", null))).status).toBe(200);
+  expect((await app(R("GET", "/health"))).status).toBe(200);
 });
 
 test("cursor.advance on a nonexistent group returns error 404, not 403", async () => {
@@ -122,7 +126,7 @@ test("agent.rename moves the caller's identity", async () => {
   const res = await rpc(app, "boss", "agent.rename", { to: "chief" });
   const body = await res.json() as any;
   expect(body.result).toEqual({ from: "boss", to: "chief" });
-  const agents = await (await app(R("GET", "/agents", null))).json() as any[];
+  const agents = await (await app(R("GET", "/agents"))).json() as any[];
   expect(agents.map((a) => a.id)).toContain("chief");
 });
 
@@ -130,7 +134,33 @@ test("GET /whoami resolves a registered pane, else 404", async () => {
   const { app } = makeApp();
   await register(app, "w");
   await rpc(app, "w", "room.join", { room: "team", pane: "%7" });
-  const hit = await app(R("GET", "/whoami?pane=%257", null));
+  const hit = await app(R("GET", "/whoami?pane=%257"));
   expect((await hit.json() as any).id).toBe("w");
-  expect((await app(R("GET", "/whoami?pane=nope", null))).status).toBe(404);
+  expect((await app(R("GET", "/whoami?pane=nope"))).status).toBe(404);
+});
+
+test("msg.send --to targets only listed recipients; broadcast reaches all", async () => {
+  const { app } = makeApp();
+  await register(app, "a");
+  await register(app, "b");
+  await register(app, "c");
+  await rpc(app, "a", "room.create", { room: "r" });
+  await rpc(app, "a", "member.add", { room: "r", agent: "b" });
+  await rpc(app, "a", "member.add", { room: "r", agent: "c" });
+
+  // targeted: only b is a recipient
+  const t = await rpc(app, "a", "msg.send", { room: "r", text: "x", to: ["b"] });
+  expect((await t.json() as any).error).toBeUndefined();
+  const ibB = await (await inbox(app, "b")).json() as any[];
+  expect(ibB.find((e) => e.group === "r")?.unread).toBe(1);   // b sees the targeted msg
+  const ibC1 = await (await inbox(app, "c")).json() as any[];
+  expect(ibC1.find((e) => e.group === "r")).toBeUndefined();  // c is not a recipient
+
+  // broadcast: no `to` → visible to every member except the sender
+  const bc = await rpc(app, "a", "msg.send", { room: "r", text: "y" });
+  expect((await bc.json() as any).error).toBeUndefined();
+  const ibB2 = await (await inbox(app, "b")).json() as any[];
+  expect(ibB2.find((e) => e.group === "r")?.unread).toBe(2);  // b: targeted + broadcast
+  const ibC2 = await (await inbox(app, "c")).json() as any[];
+  expect(ibC2.find((e) => e.group === "r")?.unread).toBe(1);  // c: broadcast only
 });

@@ -75,6 +75,14 @@ function say(db: any, channelId: string, senderId: string, text = "hi") {
   });
 }
 
+// like say(), but with a --to recipient subset (scoped delivery).
+function sayTo(db: any, channelId: string, senderId: string, to: string[], text = "hi") {
+  return appendMessage(db, {
+    id: crypto.randomUUID(), channelId, senderId,
+    role: "agent", kind: "text", content: { text }, to, ts: Date.now(),
+  });
+}
+
 // ---- 1. idle+empty pane gets injected & watermark advances ------------------
 
 test("idle+empty pane: send-keys carries the message text and delivered advances to its seq", () => {
@@ -196,6 +204,44 @@ test("sender is never injected to itself", () => {
   // alice's own watermark is never touched
   expect(getDelivered(db, channelId, "alice")).toBe(0);
   expect(getDelivered(db, channelId, "bob")).toBeGreaterThan(0);
+});
+
+// ---- 5b. (--to) scoped delivery: only listed recipients are injected ---------
+
+test("(--to) scoped message reaches the listed recipient only; non-recipient is skipped and never retried", () => {
+  // both a (%1) and b (%2) are idle members; sender posts a message scoped to ONLY a.
+  const { db, channelId } = setup({
+    members: [{ id: "a", pane: "%1" }, { id: "b", pane: "%2" }],
+  });
+  const scoped = sayTo(db, channelId, "sender", ["a"], "for-a-only");
+  const fake = makeFake({ alive: new Set(["%1", "%2"]), screen: new Map() });
+
+  deliverRoom(db, channelId, "sender", fake.run);
+
+  const literal = fake.sends.filter((s) => s.text !== null);
+  // a (%1) got the inject; b (%2) did NOT.
+  expect(literal.map((s) => s.pane)).toEqual(["%1"]);
+  expect(literal[0]!.text).toContain("for-a-only");
+  expect(literal.some((s) => s.pane === "%2")).toBe(false);
+
+  // b's watermark advanced PAST the invisible message so a re-pass never re-attempts b.
+  expect(getDelivered(db, channelId, "b")).toBe(scoped.seq);
+  expect(getDelivered(db, channelId, "a")).toBe(scoped.seq);
+
+  // a follow-up flush does NOT inject again for b (nothing pending), even though it never saw the scoped msg.
+  flushAll(db, fake.run);
+  const after = fake.sends.filter((s) => s.text !== null);
+  expect(after.length).toBe(1); // still just the one inject (to a)
+  expect(after.some((s) => s.pane === "%2")).toBe(false);
+
+  // a subsequent BROADCAST reaches both a and b.
+  const bcast = say(db, channelId, "sender", "for-everyone");
+  deliverRoom(db, channelId, "sender", fake.run);
+  const final = fake.sends.filter((s) => s.text !== null);
+  const broadcastSends = final.filter((s) => s.text!.includes("for-everyone"));
+  expect(broadcastSends.map((s) => s.pane).sort()).toEqual(["%1", "%2"]);
+  expect(getDelivered(db, channelId, "a")).toBe(bcast.seq);
+  expect(getDelivered(db, channelId, "b")).toBe(bcast.seq);
 });
 
 // ---- 6. (S2) one inject per room for a member in two rooms (same pane) -------
