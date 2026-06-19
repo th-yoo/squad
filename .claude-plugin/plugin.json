@@ -1,6 +1,6 @@
 {
   "name": "squad",
-  "version": "0.10.0",
+  "version": "0.10.1",
   "description": "Squad: a flat group-chat bus for Claude agents running in tmux — named rooms of equal peers (no master/slave). Delivery is pty notification: the daemon injects each message into the member's pane via tmux send-keys, with optional --to recipient scoping. No SSE, no MCP; squad launches nothing.",
   "author": { "name": "Yoo, Taihyung" }
 }
