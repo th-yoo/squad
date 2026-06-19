@@ -167,6 +167,11 @@ Ctrl-b w  pick window    Ctrl-b c  new window    Ctrl-b d  detach    Ctrl-b [  s
 tmux attach -t squad     reattach later
 ```
 
+**Optional sample config** — `docs/squad.tmux.conf` turns on mouse-wheel scrolling and copies
+selections to your system clipboard (set the clipboard command for your OS). Squad runs fine on
+vanilla tmux; this just makes watching/driving the panes nicer. Apply it with
+`tmux source-file docs/squad.tmux.conf`, or copy the lines into your `~/.tmux.conf`.
+
 ## Step 1 — workspace + cockpit
 
 ```bash
