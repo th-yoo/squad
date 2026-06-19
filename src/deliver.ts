@@ -41,7 +41,7 @@ function fmt(room: string, feed: Message[], me: string): string {
   const last = feed[feed.length - 1]!;
   const audience = last.to?.length ? [...new Set([last.senderId, ...last.to])].filter((id) => id !== me) : [];
   const hint = audience.length
-    ? `(reply: squad msg send ${room} "…" --to ${audience.join(",")})`
+    ? `**Specify recipients with --to** or it broadcasts to the whole room: squad msg send ${room} "…" --to ${audience.join(",")}`
     : `(reply: squad msg send ${room} "…")`;
   return feed.length === 1
     ? `[squad #${room}] ${line(feed[0]!)}  ${hint}`
