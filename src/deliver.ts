@@ -40,20 +40,22 @@ export function paneAlive(run: TmuxRun, socket: string | null, pane: string): bo
  * ponytail: best-effort heuristic + re-capture before inject; residual TOCTOU recovered via
  * `squad msg read`. A real lock needs TUI cooperation that doesn't exist.
  *
- * ⚠️ CALIBRATION: the busy/prompt regexes below must be pinned against a real `tmux capture-pane -p`
- * of an idle vs. busy `claude` pane on the target (Rocky Linux) — they cannot be validated on WSL.
+ * CALIBRATED against the Claude Code TUI (capture-pane -p): the input prompt char is `❯`; while
+ * the model is working (incl. the post-turn stop-hook "Synthesizing…" phase) the footer shows
+ * "esc to interrupt"; when idle it shows "← for agents" / "for shortcuts" instead. The submitted
+ * prompt also echoes as a history line starting `❯`, so we take the LAST `❯` line as the live box.
  */
 export function paneIsIdleAndEmpty(run: TmuxRun, socket: string | null, pane: string): boolean {
   const r = tmux(run, socket, ["capture-pane", "-p", "-t", pane]);
   if (r.exitCode !== 0) return false;
   const screen = r.stdout;
-  // (a) not mid-turn
-  if (/esc to interrupt|ctrl\+c to|Running…|Thinking…|Compacting|Cancelling/i.test(screen)) return false;
-  // (b) input box empty — the prompt line ("│ > …") has nothing after the '>'
+  // (a) not mid-turn / not running stop hooks
+  if (/esc to interrupt|Synthesizing…|running stop hooks|Compacting|Cancelling/i.test(screen)) return false;
+  // (b) input box empty — the LAST `❯` line has nothing after the prompt char
   const lines = screen.split("\n").map((l) => l.replace(/\s+$/, ""));
-  const promptLine = [...lines].reverse().find((l) => /(^|[│|])\s*>\s/.test(l) || /(^|[│|])\s*>\s*$/.test(l));
-  if (promptLine === undefined) return false; // can't locate the box → don't risk an inject
-  return /(^|[│|])\s*>\s*$/.test(promptLine);
+  const box = [...lines].reverse().find((l) => l.includes("❯"));
+  if (box === undefined) return false; // can't locate the box → don't risk an inject
+  return /^\s*❯\s*$/.test(box);
 }
 
 function inject(run: TmuxRun, socket: string | null, pane: string, text: string): void {
