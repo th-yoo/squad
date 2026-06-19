@@ -1,54 +1,29 @@
 import { test, expect } from "bun:test";
 import { freshDb } from "./helpers.ts";
-import { deliverRoom, flushAll, type TmuxRun } from "../src/deliver.ts";
+import { deliverRoom, flushAll, type MkInjector } from "../src/deliver.ts";
 import * as ch from "../src/channels.ts";
 import * as groups from "../src/groups.ts";
-import { registerAgent } from "../src/registry.ts";
-import { getDelivered } from "../src/registry.ts";
+import { registerAgent, getDelivered } from "../src/registry.ts";
 import { appendMessage } from "../src/messages.ts";
 
-// ---- fake tmux driver -------------------------------------------------------
-// A pane is described by whether it's alive (present in `list-panes`) and what
-// its `capture-pane` screen looks like. send-keys calls are recorded so a test
-// can assert an inject happened (and with what text).
+// ---- fake injector factory --------------------------------------------------
+// deliver.ts speaks the pty port (inject/ready/alive), not tmux. A pane is described by
+// whether it's alive and whether it's "ready" (idle+empty box). inject() calls are recorded.
 
-const IDLE = "❯ \n  ⏵⏵ auto mode on · ← for agents"; // idle+empty prompt (real claude TUI), no busy marker
-const BUSY = "❯ \n  ⏵⏵ auto mode on · esc to interrupt"; // mid-turn — must NOT inject
-
-interface SendKey { pane: string; text: string | null; enter: boolean; socket: string | null }
-
+interface Injected { pane: string; text: string; socket: string | null }
 interface FakeConfig {
-  alive: Set<string>; // pane ids present in list-panes -a
-  screen: Map<string, string>; // pane id -> capture-pane output (default IDLE)
+  alive: Set<string>;  // pane ids that exist
+  busy?: Set<string>;  // pane ids whose box is NOT ready (busy/dirty) → ready()=false
 }
 
 function makeFake(cfg: FakeConfig) {
-  const sends: SendKey[] = [];
-  const run: TmuxRun = (args: string[]) => {
-    // strip a possible leading "-S <socket>"
-    let socket: string | null = null;
-    let a = args;
-    if (a[0] === "-S") { socket = a[1] ?? null; a = a.slice(2); }
-    const sub = a[0];
-    if (sub === "list-panes") {
-      return { stdout: [...cfg.alive].join("\n"), exitCode: 0 };
-    }
-    if (sub === "capture-pane") {
-      // capture-pane -p -t <pane>
-      const pane = a[a.indexOf("-t") + 1]!;
-      return { stdout: cfg.screen.get(pane) ?? IDLE, exitCode: 0 };
-    }
-    if (sub === "send-keys") {
-      // send-keys -t <pane> -l <text>   OR   send-keys -t <pane> Enter
-      const pane = a[a.indexOf("-t") + 1]!;
-      const li = a.indexOf("-l");
-      if (li >= 0) sends.push({ pane, text: a[li + 1] ?? null, enter: false, socket });
-      else sends.push({ pane, text: null, enter: true, socket });
-      return { stdout: "", exitCode: 0 };
-    }
-    return { stdout: "", exitCode: 0 };
-  };
-  return { run, sends };
+  const sends: Injected[] = [];
+  const mk: MkInjector = (socket, pane) => ({
+    inject(text) { sends.push({ pane, text, socket }); },
+    ready() { return !(cfg.busy?.has(pane)); },
+    alive() { return cfg.alive.has(pane); },
+  });
+  return { mk, sends };
 }
 
 // ---- scenario setup ---------------------------------------------------------
@@ -74,7 +49,6 @@ function say(db: any, channelId: string, senderId: string, text = "hi") {
     role: "agent", kind: "text", content: { text }, ts: Date.now(),
   });
 }
-
 // like say(), but with a --to recipient subset (scoped delivery).
 function sayTo(db: any, channelId: string, senderId: string, to: string[], text = "hi") {
   return appendMessage(db, {
@@ -85,23 +59,17 @@ function sayTo(db: any, channelId: string, senderId: string, to: string[], text 
 
 // ---- 1. idle+empty pane gets injected & watermark advances ------------------
 
-test("idle+empty pane: send-keys carries the message text and delivered advances to its seq", () => {
+test("ready pane: inject carries the message text and delivered advances to its seq", () => {
   const { db, channelId } = setup({ members: [{ id: "bob", pane: "%1" }] });
   const m = say(db, channelId, "alice", "hello world");
-  const fake = makeFake({ alive: new Set(["%1"]), screen: new Map() }); // default IDLE
+  const fake = makeFake({ alive: new Set(["%1"]) }); // ready by default
 
-  deliverRoom(db, channelId, "alice", fake.run);
+  deliverRoom(db, channelId, "alice", fake.mk);
 
-  // injected: one -l text send + one Enter send
-  const literal = fake.sends.filter((s) => s.text !== null);
-  const enters = fake.sends.filter((s) => s.enter);
-  expect(literal.length).toBe(1);
-  expect(enters.length).toBe(1);
-  expect(literal[0]!.pane).toBe("%1");
-  expect(literal[0]!.text).toContain("hello world");
-  expect(literal[0]!.text).toContain("[squad #r]");
-
-  // watermark advanced to the injected message's seq
+  expect(fake.sends.length).toBe(1);
+  expect(fake.sends[0]!.pane).toBe("%1");
+  expect(fake.sends[0]!.text).toContain("hello world");
+  expect(fake.sends[0]!.text).toContain("[squad #r]");
   expect(getDelivered(db, channelId, "bob")).toBe(m.seq);
 });
 
@@ -110,77 +78,83 @@ test("idle+empty pane: send-keys carries the message text and delivered advances
 test("(B1) a later message injects on the next pass and delivered advances exactly to it", () => {
   const { db, channelId } = setup({ members: [{ id: "bob", pane: "%1" }] });
   const m1 = say(db, channelId, "alice", "first");
-  const fake = makeFake({ alive: new Set(["%1"]), screen: new Map() });
+  const fake = makeFake({ alive: new Set(["%1"]) });
 
-  deliverRoom(db, channelId, "alice", fake.run);
+  deliverRoom(db, channelId, "alice", fake.mk);
   expect(getDelivered(db, channelId, "bob")).toBe(m1.seq);
-  const after1 = fake.sends.filter((s) => s.text !== null).length;
-  expect(after1).toBe(1);
+  expect(fake.sends.length).toBe(1);
 
-  // a brand-new message appended AFTER the first delivery
   const m2 = say(db, channelId, "alice", "second");
-  deliverRoom(db, channelId, "alice", fake.run);
+  deliverRoom(db, channelId, "alice", fake.mk);
 
-  const literal = fake.sends.filter((s) => s.text !== null);
-  expect(literal.length).toBe(2); // exactly one more inject
-  expect(literal[1]!.text).toContain("second");
-  expect(literal[1]!.text).not.toContain("first"); // not re-sent
-  // delivered lands exactly on m2.seq — never past it
+  expect(fake.sends.length).toBe(2); // exactly one more inject
+  expect(fake.sends[1]!.text).toContain("second");
+  expect(fake.sends[1]!.text).not.toContain("first"); // not re-sent
   expect(getDelivered(db, channelId, "bob")).toBe(m2.seq);
 });
 
 test("(B1) delivered never advances past an un-injected message (busy then idle)", () => {
   const { db, channelId } = setup({ members: [{ id: "bob", pane: "%1" }] });
   const m1 = say(db, channelId, "alice", "one");
-  // pane busy on the first pass: NOT injected, watermark frozen
-  const busy = makeFake({ alive: new Set(["%1"]), screen: new Map([["%1", BUSY]]) });
-  deliverRoom(db, channelId, "alice", busy.run);
+  // pane busy (not ready) on the first pass, message fresh (not overdue): frozen
+  const busy = makeFake({ alive: new Set(["%1"]), busy: new Set(["%1"]) });
+  deliverRoom(db, channelId, "alice", busy.mk, () => m1.ts + 100);
   expect(busy.sends.length).toBe(0);
   expect(getDelivered(db, channelId, "bob")).toBe(0);
 
-  // a second message arrives, pane now idle → both injected in one feed,
-  // delivered advances to the LAST (m2), having injected m1 too (never skipped).
+  // a second message arrives, pane now ready → both injected in one feed.
   const m2 = say(db, channelId, "alice", "two");
-  const idle = makeFake({ alive: new Set(["%1"]), screen: new Map() });
-  deliverRoom(db, channelId, "alice", idle.run);
-  const literal = idle.sends.filter((s) => s.text !== null);
-  expect(literal.length).toBe(1);
-  expect(literal[0]!.text).toContain("one");
-  expect(literal[0]!.text).toContain("two");
+  const idle = makeFake({ alive: new Set(["%1"]) });
+  deliverRoom(db, channelId, "alice", idle.mk);
+  expect(idle.sends.length).toBe(1);
+  expect(idle.sends[0]!.text).toContain("one");
+  expect(idle.sends[0]!.text).toContain("two");
   expect(getDelivered(db, channelId, "bob")).toBe(m2.seq);
   expect(m2.seq).toBe(m1.seq + 1);
 });
 
-// ---- 3. busy pane → no inject, watermark unchanged --------------------------
+// ---- 3. busy + not overdue → defer; overdue → deliver anyway (A′ deadline) ---
 
-test("busy pane ('esc to interrupt'): no send-keys, delivered stays at 0", () => {
+test("busy (not-ready) pane that isn't overdue: no inject, delivered stays at 0", () => {
   const { db, channelId } = setup({ members: [{ id: "bob", pane: "%1" }] });
-  say(db, channelId, "alice", "ping");
-  const fake = makeFake({ alive: new Set(["%1"]), screen: new Map([["%1", BUSY]]) });
+  const m = say(db, channelId, "alice", "ping");
+  const fake = makeFake({ alive: new Set(["%1"]), busy: new Set(["%1"]) });
 
-  deliverRoom(db, channelId, "alice", fake.run);
+  deliverRoom(db, channelId, "alice", fake.mk, () => m.ts + 100); // fresh → not overdue
 
   expect(fake.sends.length).toBe(0);
   expect(getDelivered(db, channelId, "bob")).toBe(0);
 });
 
+test("(A′) an OVERDUE message is delivered even to a busy/not-ready pane (no silent stall)", () => {
+  const { db, channelId } = setup({ members: [{ id: "bob", pane: "%1" }] });
+  const m = say(db, channelId, "alice", "urgent");
+  const fake = makeFake({ alive: new Set(["%1"]), busy: new Set(["%1"]) }); // never ready
+
+  // before the deadline → still deferred
+  deliverRoom(db, channelId, "alice", fake.mk, () => m.ts + 1000);
+  expect(fake.sends.length).toBe(0);
+
+  // past the deadline (>4s) → delivered regardless of ready()
+  deliverRoom(db, channelId, "alice", fake.mk, () => m.ts + 5000);
+  expect(fake.sends.length).toBe(1);
+  expect(fake.sends[0]!.text).toContain("urgent");
+  expect(getDelivered(db, channelId, "bob")).toBe(m.seq);
+});
+
 // ---- 4. dead pane → markPaneOffline, no inject ------------------------------
 
-test("dead pane (id absent from list-panes): flips status offline, no inject", () => {
+test("dead pane (not alive): flips status offline, no inject", () => {
   const { db, channelId } = setup({ members: [{ id: "bob", pane: "%9" }] });
   say(db, channelId, "alice", "ping");
-  // %9 is NOT in the alive set
-  const fake = makeFake({ alive: new Set(["%1", "%2"]), screen: new Map() });
+  const fake = makeFake({ alive: new Set(["%1", "%2"]) }); // %9 not alive
 
-  deliverRoom(db, channelId, "alice", fake.run);
+  deliverRoom(db, channelId, "alice", fake.mk);
 
   expect(fake.sends.length).toBe(0);
-  const infos = ch.recipientInfos(db, channelId, "alice");
-  const bob = infos.find((i) => i.agentId === "bob")!;
+  const bob = ch.recipientInfos(db, channelId, "alice").find((i) => i.agentId === "bob")!;
   expect(bob.status).toBe("offline");
-  // direct membership query corroborates
-  const row = db.query<{ status: string }, [string]>(
-    "SELECT status FROM memberships WHERE pane=?").get("%9");
+  const row = db.query<{ status: string }, [string]>("SELECT status FROM memberships WHERE pane=?").get("%9");
   expect(row?.status).toBe("offline");
   expect(getDelivered(db, channelId, "bob")).toBe(0);
 });
@@ -188,57 +162,43 @@ test("dead pane (id absent from list-panes): flips status offline, no inject", (
 // ---- 5. sender is excluded --------------------------------------------------
 
 test("sender is never injected to itself", () => {
-  // both members have live idle panes; alice is the sender
   const { db, channelId } = setup({
     members: [{ id: "alice", pane: "%1" }, { id: "bob", pane: "%2" }],
   });
   say(db, channelId, "alice", "hello");
-  const fake = makeFake({ alive: new Set(["%1", "%2"]), screen: new Map() });
+  const fake = makeFake({ alive: new Set(["%1", "%2"]) });
 
-  deliverRoom(db, channelId, "alice", fake.run);
+  deliverRoom(db, channelId, "alice", fake.mk);
 
-  const literal = fake.sends.filter((s) => s.text !== null);
-  // only bob (%2) gets it; alice (%1) does not
-  expect(literal.map((s) => s.pane)).toEqual(["%2"]);
-  expect(literal.some((s) => s.pane === "%1")).toBe(false);
-  // alice's own watermark is never touched
+  expect(fake.sends.map((s) => s.pane)).toEqual(["%2"]); // only bob, not alice's own pane
   expect(getDelivered(db, channelId, "alice")).toBe(0);
   expect(getDelivered(db, channelId, "bob")).toBeGreaterThan(0);
 });
 
 // ---- 5b. (--to) scoped delivery: only listed recipients are injected ---------
 
-test("(--to) scoped message reaches the listed recipient only; non-recipient is skipped and never retried", () => {
-  // both a (%1) and b (%2) are idle members; sender posts a message scoped to ONLY a.
+test("(--to) scoped message reaches the listed recipient only; non-recipient skipped and not retried", () => {
   const { db, channelId } = setup({
     members: [{ id: "a", pane: "%1" }, { id: "b", pane: "%2" }],
   });
   const scoped = sayTo(db, channelId, "sender", ["a"], "for-a-only");
-  const fake = makeFake({ alive: new Set(["%1", "%2"]), screen: new Map() });
+  const fake = makeFake({ alive: new Set(["%1", "%2"]) });
 
-  deliverRoom(db, channelId, "sender", fake.run);
+  deliverRoom(db, channelId, "sender", fake.mk);
 
-  const literal = fake.sends.filter((s) => s.text !== null);
-  // a (%1) got the inject; b (%2) did NOT.
-  expect(literal.map((s) => s.pane)).toEqual(["%1"]);
-  expect(literal[0]!.text).toContain("for-a-only");
-  expect(literal.some((s) => s.pane === "%2")).toBe(false);
-
-  // b's watermark advanced PAST the invisible message so a re-pass never re-attempts b.
+  expect(fake.sends.map((s) => s.pane)).toEqual(["%1"]); // only a (%1)
+  expect(fake.sends[0]!.text).toContain("for-a-only");
+  // b's watermark advanced PAST the invisible message — a re-pass never re-attempts b.
   expect(getDelivered(db, channelId, "b")).toBe(scoped.seq);
   expect(getDelivered(db, channelId, "a")).toBe(scoped.seq);
 
-  // a follow-up flush does NOT inject again for b (nothing pending), even though it never saw the scoped msg.
-  flushAll(db, fake.run);
-  const after = fake.sends.filter((s) => s.text !== null);
-  expect(after.length).toBe(1); // still just the one inject (to a)
-  expect(after.some((s) => s.pane === "%2")).toBe(false);
+  flushAll(db, fake.mk);
+  expect(fake.sends.length).toBe(1); // still just the one inject (to a)
 
   // a subsequent BROADCAST reaches both a and b.
   const bcast = say(db, channelId, "sender", "for-everyone");
-  deliverRoom(db, channelId, "sender", fake.run);
-  const final = fake.sends.filter((s) => s.text !== null);
-  const broadcastSends = final.filter((s) => s.text!.includes("for-everyone"));
+  deliverRoom(db, channelId, "sender", fake.mk);
+  const broadcastSends = fake.sends.filter((s) => s.text.includes("for-everyone"));
   expect(broadcastSends.map((s) => s.pane).sort()).toEqual(["%1", "%2"]);
   expect(getDelivered(db, channelId, "a")).toBe(bcast.seq);
   expect(getDelivered(db, channelId, "b")).toBe(bcast.seq);
@@ -252,32 +212,24 @@ test("(S2) member in TWO rooms gets ONE inject per room via flushAll — not mer
   const r2 = groups.createGroup(db, "beta");
   registerAgent(db, { id: "bob", name: "bob" });
   registerAgent(db, { id: "alice", name: "alice" });
-  // bob is in both rooms on the SAME pane %1
   for (const g of [r1, r2]) {
     ch.addMember(db, g.channelId, "bob", false);
     ch.setMembershipPane(db, g.channelId, "bob", "%1", null);
   }
-  // each room has a fresh message (from alice, who is not a recipient here)
   const a1 = say(db, r1.channelId, "alice", "from-alpha");
   const a2 = say(db, r2.channelId, "alice", "from-beta");
 
-  const fake = makeFake({ alive: new Set(["%1"]), screen: new Map() });
-  flushAll(db, fake.run);
+  const fake = makeFake({ alive: new Set(["%1"]) });
+  flushAll(db, fake.mk);
 
-  const literal = fake.sends.filter((s) => s.text !== null);
-  // exactly TWO injects — one per room — not a single merged blob
-  expect(literal.length).toBe(2);
-  const texts = literal.map((s) => s.text!);
+  expect(fake.sends.length).toBe(2); // one per room, not a merged blob
+  const texts = fake.sends.map((s) => s.text);
   const alpha = texts.find((t) => t.includes("[squad #alpha]"));
   const beta = texts.find((t) => t.includes("[squad #beta]"));
-  expect(alpha).toBeDefined();
-  expect(beta).toBeDefined();
   expect(alpha).toContain("from-alpha");
-  expect(alpha).not.toContain("from-beta"); // not merged
+  expect(alpha).not.toContain("from-beta");
   expect(beta).toContain("from-beta");
   expect(beta).not.toContain("from-alpha");
-
-  // per-room watermarks each advance to their own message
   expect(getDelivered(db, r1.channelId, "bob")).toBe(a1.seq);
   expect(getDelivered(db, r2.channelId, "bob")).toBe(a2.seq);
 });
