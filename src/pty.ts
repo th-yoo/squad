@@ -28,6 +28,11 @@ export function tmuxInjector(socket: string | null, pane: string, run: Run = tmu
   const tmux = (args: string[]) => run(socket ? ["-S", socket, ...args] : args);
   return {
     inject(text) {
+      // If the pane is scrolled into copy-mode (e.g. the user wheel-scrolled with `mouse on`), keys
+      // would land in the scroll view, not claude — so drop out of it first.
+      if (tmux(["display-message", "-p", "-t", pane, "#{pane_in_mode}"]).stdout.trim() === "1") {
+        tmux(["send-keys", "-t", pane, "-X", "cancel"]);
+      }
       // bracketed paste → the message lands as one cohesive block (won't interleave char-by-char with
       // a human mid-typing, and embedded newlines won't prematurely submit). Trailing Enter submits.
       tmux(["send-keys", "-t", pane, "-l", `\x1b[200~${text}\x1b[201~`]);
