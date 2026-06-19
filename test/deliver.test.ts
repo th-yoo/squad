@@ -12,8 +12,8 @@ import { appendMessage } from "../src/messages.ts";
 // its `capture-pane` screen looks like. send-keys calls are recorded so a test
 // can assert an inject happened (and with what text).
 
-const IDLE = "│ > "; // idle+empty prompt: matches /(^|[│|])\s*>\s*$/, no busy marker
-const BUSY = "│ > foo\n  esc to interrupt"; // mid-turn — must NOT inject
+const IDLE = "❯ \n  ⏵⏵ auto mode on · ← for agents"; // idle+empty prompt (real claude TUI), no busy marker
+const BUSY = "❯ \n  ⏵⏵ auto mode on · esc to interrupt"; // mid-turn — must NOT inject
 
 interface SendKey { pane: string; text: string | null; enter: boolean; socket: string | null }
 
