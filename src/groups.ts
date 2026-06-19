@@ -1,9 +1,6 @@
 import type { Database } from "bun:sqlite";
-import { normalizeId } from "./types.ts";
-import { addMember, type Channel } from "./channels.ts";
 
-export interface Group { channelId: string; name: string; masterId: string | null; }
-interface GroupsCfg { turnBudget: number; }
+export interface Group { channelId: string; name: string; }
 
 const GROUP_RE = /^[a-z0-9_-]+$/;
 function normGroup(name: string): string {
@@ -12,25 +9,18 @@ function normGroup(name: string): string {
   return n;
 }
 
-export function createGroup(db: Database, cfg: GroupsCfg, name: string, masterId: string | null): Group {
+/** Create-or-join a room. Idempotent: a re-create on the deterministic id/group_name is a no-op. */
+export function createGroup(db: Database, name: string): Group {
   const n = normGroup(name);
   const id = `group_${n}`;
-  const master = masterId ? normalizeId(masterId) : null;
-  const tx = db.transaction(() => {
-    db.run(
-      // bare ON CONFLICT (no column): the deterministic id `group_${n}` AND group_name are both
-      // unique, so a re-create would otherwise raise the PRIMARY-KEY conflict that a
-      // column-qualified `ON CONFLICT(group_name)` would NOT catch. Bare form = idempotent.
-      `INSERT INTO channels (id, kind, name, group_name, master_id, next_seq, turn_budget, created_at)
-       VALUES (?, 'room', ?, ?, ?, 1, ?, ?) ON CONFLICT DO NOTHING`,
-      [id, n, n, master, cfg.turnBudget, Date.now()]);
-    if (master) addMember(db, resolveGroupId(db, n)!, master, false);
-  });
-  tx();
+  db.run(
+    `INSERT INTO channels (id, name, group_name, next_seq, created_at)
+     VALUES (?, ?, ?, 1, ?) ON CONFLICT DO NOTHING`,
+    [id, n, n, Date.now()]);
   return getGroup(db, n)!;
 }
 
-function rowToGroup(r: any): Group { return { channelId: r.id, name: r.group_name, masterId: r.master_id }; }
+function rowToGroup(r: any): Group { return { channelId: r.id, name: r.group_name }; }
 
 export function getGroup(db: Database, name: string): Group | null {
   const r = db.query<any, [string]>("SELECT * FROM channels WHERE group_name=?").get(normGroup(name));
@@ -39,22 +29,10 @@ export function getGroup(db: Database, name: string): Group | null {
 export function resolveGroupId(db: Database, name: string): string | null {
   return db.query<{ id: string }, [string]>("SELECT id FROM channels WHERE group_name=?").get(normGroup(name))?.id ?? null;
 }
-export function joinGroup(db: Database, name: string, agentId: string): void {
-  const id = resolveGroupId(db, name);
-  if (!id) throw new Error(`no such group: ${name}`);
-  addMember(db, id, normalizeId(agentId), false);
-}
-export function setMaster(db: Database, name: string, agentId: string): void {
-  const id = resolveGroupId(db, name);
-  if (!id) throw new Error(`no such group: ${name}`);
-  const a = normalizeId(agentId);
-  db.run("UPDATE channels SET master_id=? WHERE id=?", [a, id]);
-  addMember(db, id, a, false);
-}
-export function listGroups(db: Database): Array<{ name: string; masterId: string | null; members: string[] }> {
-  return db.query<any, []>("SELECT id, group_name, master_id FROM channels WHERE group_name IS NOT NULL ORDER BY group_name").all()
+export function listGroups(db: Database): Array<{ name: string; members: string[] }> {
+  return db.query<any, []>("SELECT id, group_name FROM channels WHERE group_name IS NOT NULL ORDER BY group_name").all()
     .map((r) => ({
-      name: r.group_name, masterId: r.master_id,
+      name: r.group_name,
       members: db.query<{ agent_id: string }, [string]>("SELECT agent_id FROM memberships WHERE channel_id=?").all(r.id).map((m) => m.agent_id),
     }));
 }

@@ -1,37 +1,24 @@
 import type { Database } from "bun:sqlite";
-import { createHash, randomUUID } from "node:crypto";
-import { validateAgentCard, normalizeId, type AgentCard, type ValidationCfg } from "./types.ts";
+import { validateAgentCard, normalizeId, type AgentCard } from "./types.ts";
 
-export interface AgentRow {
-  id: string; name: string; autoSpawn: boolean; spawnDisabled: boolean;
-  sessionId: string | null; tokenHash: string | null; card: AgentCard;
-}
+export interface AgentRow { id: string; name: string; card: AgentCard; }
 
-const sha256 = (s: string) => createHash("sha256").update(s).digest("hex");
-
-export function registerAgent(db: Database, cfg: ValidationCfg, input: unknown): { card: AgentCard; token: string } {
-  const card = validateAgentCard(input, cfg);
-  const token = randomUUID();
-  const tokenHash = sha256(token);
+export function registerAgent(db: Database, input: unknown): { card: AgentCard } {
+  const card = validateAgentCard(input);
   db.run(
-    `INSERT INTO agents (id, name, description, card_json, session_id, token_hash, auto_spawn, spawn_disabled, created_at)
-     VALUES (?, ?, ?, ?, NULL, ?, ?, 0, ?)
+    `INSERT INTO agents (id, name, description, card_json, created_at)
+     VALUES (?, ?, ?, ?, ?)
      ON CONFLICT(id) DO UPDATE SET
-       name=excluded.name, description=excluded.description, card_json=excluded.card_json,
-       token_hash=excluded.token_hash, auto_spawn=excluded.auto_spawn, spawn_disabled=0`,
-    [card.id, card.name, card.description ?? null, JSON.stringify(card), tokenHash,
-     card.autoSpawn ? 1 : 0, Date.now()],
+       name=excluded.name, description=excluded.description, card_json=excluded.card_json`,
+    [card.id, card.name, card.description ?? null, JSON.stringify(card), Date.now()],
   );
-  return { card, token };
+  return { card };
 }
 
 export function getAgent(db: Database, id: string): AgentRow | null {
   const r = db.query<any, [string]>("SELECT * FROM agents WHERE id=?").get(id);
   if (!r) return null;
-  return {
-    id: r.id, name: r.name, autoSpawn: !!r.auto_spawn, spawnDisabled: !!r.spawn_disabled,
-    sessionId: r.session_id, tokenHash: r.token_hash, card: JSON.parse(r.card_json),
-  };
+  return { id: r.id, name: r.name, card: JSON.parse(r.card_json) };
 }
 
 export function listAgents(db: Database): AgentRow[] {
@@ -40,8 +27,8 @@ export function listAgents(db: Database): AgentRow[] {
 }
 
 /**
- * Rename an agent id everywhere it's a key — agents, memberships, channels.master_id, cursors,
- * delivered — atomically (also patches card.id/name). Message history (sender_id) is left as-is.
+ * Rename an agent id everywhere it's a key — agents, memberships, cursors, delivered — atomically
+ * (also patches card.id/name). Message history (sender_id) is left as-is.
  * Throws if `oldId` is absent or `newId` already exists.
  */
 export function renameAgent(db: Database, oldRaw: string, newRaw: string): void {
@@ -59,7 +46,6 @@ export function renameAgent(db: Database, oldRaw: string, newRaw: string): void 
   db.transaction(() => {
     db.run("UPDATE agents SET id=?, card_json=? WHERE id=?", [newId, JSON.stringify(card), oldId]);
     db.run("UPDATE memberships SET agent_id=? WHERE agent_id=?", [newId, oldId]);
-    db.run("UPDATE channels SET master_id=? WHERE master_id=?", [newId, oldId]);
     db.run("UPDATE cursors SET agent_id=? WHERE agent_id=?", [newId, oldId]);
     db.run("UPDATE delivered SET agent_id=? WHERE agent_id=?", [newId, oldId]);
   })();

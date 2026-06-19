@@ -6,7 +6,7 @@ test("loadConfig defaults: home under ~/.squad, db under home", () => {
   expect(c.home).toBe("/home/u/.squad");
   expect(c.dbPath).toBe("/home/u/.squad/squad.db");
   expect(c.port).toBe(4319);
-  expect(c.turnBudget).toBe(20);
+  expect(c.flushMs).toBe(1500);
 });
 
 test("loadConfig honors overrides", () => {
