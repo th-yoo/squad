@@ -188,6 +188,8 @@ test("(--to) scoped message reaches the listed recipient only; non-recipient ski
 
   expect(fake.sends.map((s) => s.pane)).toEqual(["%1"]); // only a (%1)
   expect(fake.sends[0]!.text).toContain("for-a-only");
+  // smart reply-hint: a scoped message suggests replying back to the thread (the sender), not broadcast
+  expect(fake.sends[0]!.text).toContain('--to sender');
   // b's watermark advanced PAST the invisible message — a re-pass never re-attempts b.
   expect(getDelivered(db, channelId, "b")).toBe(scoped.seq);
   expect(getDelivered(db, channelId, "a")).toBe(scoped.seq);

@@ -34,6 +34,10 @@ squad msg send <room> "text" --to a,b     # scope to a subset — only a,b are i
 Prefer `--to <ids>` when a message only concerns some members: those not listed are **never injected
 it**, so they spend no turn, no tokens, and keep their context clean. Omit `--to` for room-wide news.
 
+**Keep a directed thread directed.** If a message arrives scoped to you, its reply hint pre-fills
+`--to <thread>` (the sender + any other recipients) — reply with that, don't broadcast, so the
+exchange doesn't leak to members it didn't concern.
+
 ## Receiving
 
 You don't poll. When a new message lands in a room you belong to, the daemon types it into your input
