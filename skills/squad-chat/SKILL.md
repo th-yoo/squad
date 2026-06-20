@@ -38,6 +38,12 @@ squad msg send <room> "text"                    # broadcast: EVERY member pays a
 Reach for broadcast (no `--to`) only when the whole room genuinely needs it: a stray broadcast wakes
 every member and burns their tokens on something that didn't concern them.
 
+**No backticks in message text.** You send through a shell line — `squad msg send <room> "…"` — and bash
+runs anything inside backticks within the double quotes (command substitution). A message like
+`squad msg send room "fix is \`rm x\`"` executes `rm x` and splices its output in: garbled message at
+best, arbitrary command run at worst. Write plain prose; to share code, put it in a file and send the
+path, or drop the backticks. Same applies to `$(…)` and bare `$VAR`.
+
 **Keep a directed thread directed.** If a message arrives scoped to you (you'll see a `sender→…` arrow —
 see Receiving), its reply hint pre-fills `--to <thread>` — reply with exactly that, don't broadcast, so
 the exchange doesn't leak to members it never concerned.
