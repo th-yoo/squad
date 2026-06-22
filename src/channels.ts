@@ -2,7 +2,10 @@ import type { Database } from "bun:sqlite";
 import { normalizeId, type MemberKind } from "./types.ts";
 import { setCursor, setDelivered } from "./registry.ts";
 
-export interface RecipientInfo { agentId: string; pane: string | null; socket: string | null; status: string; kind: string; }
+export interface RecipientInfo {
+  agentId: string; pane: string | null; socket: string | null; status: string; kind: string;
+  endpoint: string | null; connId: string | null; sessionId: string | null; // goose-acp: ACP serve target + handshake ids
+}
 
 export function maxSeq(db: Database, channelId: string): number {
   const r = db.query<{ next_seq: number }, [string]>(
@@ -42,6 +45,23 @@ export function markPaneOffline(db: Database, pane: string): void {
   db.run("UPDATE memberships SET status='offline' WHERE pane=?", [pane]);
 }
 
+/** Mark one member offline by (channel, agent). For non-pane members (goose-acp) where markPaneOffline
+ *  — keyed on `pane` — can't match a NULL pane. */
+export function markMemberOffline(db: Database, channelId: string, agentId: string): void {
+  db.run("UPDATE memberships SET status='offline' WHERE channel_id=? AND agent_id=?", [channelId, normalizeId(agentId)]);
+}
+
+/** Seat a goose-acp member: an ACP session on a `goose serve` (no pane). Stores the endpoint + the
+ *  handshake ids and flips the seat online. Call addMember first so cursors are seeded. */
+export function setMembershipAcp(db: Database, channelId: string, agentId: string, endpoint: string, connId: string, sessionId: string): void {
+  db.run(
+    `INSERT INTO memberships (channel_id, agent_id, status, kind, endpoint, connection_id, session_id)
+       VALUES (?, ?, 'online', 'goose-acp', ?, ?, ?)
+     ON CONFLICT(channel_id, agent_id) DO UPDATE SET status='online', kind='goose-acp',
+       endpoint=excluded.endpoint, connection_id=excluded.connection_id, session_id=excluded.session_id`,
+    [channelId, normalizeId(agentId), endpoint, connId, sessionId]);
+}
+
 // Remove a member and cascade its channel-scoped rows (no FK declarations → manual).
 export function removeMember(db: Database, channelId: string, agentId: string): void {
   const id = normalizeId(agentId);
@@ -65,7 +85,10 @@ export function recipients(db: Database, channelId: string): string[] {
 /** Members of a room (excluding `excludeSenderId`; "" excludes nobody), with their pane/socket/status. */
 export function recipientInfos(db: Database, channelId: string, excludeSenderId: string): RecipientInfo[] {
   return db.query<any, [string, string]>(
-    `SELECT agent_id, pane, tmux_socket, status, kind FROM memberships
+    `SELECT agent_id, pane, tmux_socket, status, kind, endpoint, connection_id, session_id FROM memberships
       WHERE channel_id=? AND agent_id != ?`).all(channelId, excludeSenderId)
-    .map((r) => ({ agentId: r.agent_id, pane: r.pane, socket: r.tmux_socket, status: r.status, kind: r.kind ?? "claude" }));
+    .map((r) => ({
+      agentId: r.agent_id, pane: r.pane, socket: r.tmux_socket, status: r.status, kind: r.kind ?? "claude",
+      endpoint: r.endpoint ?? null, connId: r.connection_id ?? null, sessionId: r.session_id ?? null,
+    }));
 }

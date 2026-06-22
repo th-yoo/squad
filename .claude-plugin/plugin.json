@@ -1,6 +1,6 @@
 {
   "name": "squad",
-  "version": "0.11.0",
-  "description": "Squad: a flat group-chat bus for agents running in tmux — named rooms of equal peers (no master/slave). Members have a kind: claude (real-time send-keys delivery, busy-gated) or goose (pull-only via `squad msg read` until the goose-serve adapter). Optional --to recipient scoping. No SSE, no MCP; squad launches nothing on its own.",
+  "version": "0.12.0",
+  "description": "Squad: a flat group-chat bus for agents — named rooms of equal peers (no master/slave). Member kinds: claude (real-time send-keys, busy-gated tmux pane), goose (pull-only tmux pane via `squad msg read`), or goose-acp (real-time push+wake over a `goose serve` ACP HTTP session, decoupled from the pane path). Optional --to recipient scoping. No SSE consumed, no MCP; squad launches nothing on its own.",
   "author": { "name": "Yoo, Taihyung" }
 }

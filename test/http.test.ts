@@ -164,3 +164,46 @@ test("msg.send --to targets only listed recipients; broadcast reaches all", asyn
   const ibC2 = await (await inbox(app, "c")).json() as any[];
   expect(ibC2.find((e) => e.group === "r")?.unread).toBe(1);  // c: broadcast only
 });
+
+// ---- goose-acp join (ACP handshake over an injected fake `goose serve`) ----
+function fakeGooseServe() {
+  const methods: string[] = [];
+  const fetchImpl = (_url: string, init: any) => {
+    const body = JSON.parse(init.body); methods.push(body.method);
+    if (body.method === "initialize") return Promise.resolve(new Response("{}", { status: 200, headers: { "Acp-Connection-Id": "C1" } }));
+    if (body.method === "session/new") return Promise.resolve(new Response(JSON.stringify({ result: { sessionId: "S1" } }), { status: 200, headers: { "Acp-Session-Id": "S1" } }));
+    if (body.method === "session/prompt") return Promise.resolve(new Response(JSON.stringify({ result: { stopReason: "endTurn" } }), { status: 200 }));
+    return Promise.resolve(new Response("{}", { status: 500 }));
+  };
+  return { fetchImpl, methods };
+}
+
+test("room.join kind=goose-acp handshakes goose serve, seats the member, sends onboarding", async () => {
+  const db = freshDb();
+  const { fetchImpl, methods } = fakeGooseServe();
+  const app = buildApp({ db, cfg: { inboxPeek: 20 }, now: () => 1, fetchImpl });
+  const res = await rpc(app, "gb", "room.join", { room: "r1", kind: "goose-acp", endpoint: "http://127.0.0.1:3284", cwd: "/work" });
+  const body = await res.json() as any;
+  expect(body.error).toBeUndefined();
+  expect(body.result).toMatchObject({ joined: "r1", kind: "goose-acp", sessionId: "S1" });
+  expect(methods).toEqual(["initialize", "session/new", "session/prompt"]); // handshake + onboarding prelude
+  const members = await (await app(R("GET", "/groups/r1/members"))).json() as any[];
+  const gb = members.find((m) => m.agentId === "gb");
+  expect(gb).toMatchObject({ kind: "goose-acp", endpoint: "http://127.0.0.1:3284", connId: "C1", sessionId: "S1", pane: null });
+});
+
+test("room.join kind=goose-acp → 503 when goose serve is unreachable", async () => {
+  const db = freshDb();
+  const fetchImpl = () => Promise.reject(new Error("ECONNREFUSED"));
+  const app = buildApp({ db, cfg: { inboxPeek: 20 }, now: () => 1, fetchImpl });
+  const res = await rpc(app, "gb", "room.join", { room: "r1", kind: "goose-acp", endpoint: "http://127.0.0.1:3284" });
+  const body = await res.json() as any;
+  expect(body.error.code).toBe(503);
+  expect(body.error.message).toContain("not reachable");
+});
+
+test("room.join kind=goose-acp without endpoint → 400", async () => {
+  const { app } = makeApp();
+  const res = await rpc(app, "gb", "room.join", { room: "r1", kind: "goose-acp" });
+  expect((await res.json() as any).error.code).toBe(400);
+});

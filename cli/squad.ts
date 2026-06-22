@@ -98,16 +98,22 @@ export async function main(
     return dumpRpc(await rpc("room.join", { room, pane, socket, kind }, name));
   }
 
-  // squad goose <name> <room> [dir] — one-command goose member: join (kind=goose), drop an
-  // onboarding .goosehints, then hand THIS pane to `goose session`. Send is real-time (squad CLI);
-  // RECEIVE is pull-only (`squad msg read`) until the goose-serve adapter — send-keys push to goose
-  // is disabled on purpose (kind=goose is uncalibrated in pty.ts), so no garbled mid-state injects.
+  // squad goose <name> <room> [dir] [--serve <url>] — one-command goose member.
+  //   default (pane): join kind=goose, drop a pull-only .goosehints, hand THIS pane to `goose session`.
+  //                   Send is real-time; RECEIVE is pull-only (`squad msg read`) — no push to a goose pane.
+  //   --serve <url>:  ACP member on a running `goose serve` — real-time push + wake. No pane, no exec; the
+  //                   operator runs `goose serve --with-builtin developer` and the daemon handshakes/onboards.
   if (noun === "goose") {
     const name = positional[1], room = positional[2];
     const dir = positional[3] ?? process.cwd();
-    if (!name || !room) return { code: 1, out: "usage: squad goose <name> <room> [dir]" };
+    if (!name || !room) return { code: 1, out: "usage: squad goose <name> <room> [dir] [--serve <url>]" };
+    if (flags.serve !== undefined) {
+      if (!flags.serve) return { code: 1, out: "usage: squad goose <name> <room> [dir] --serve <baseURL>" };
+      // ACP: the daemon does the goose-serve handshake + onboarding; no pane, no `goose session` launch.
+      return dumpRpc(await rpc("room.join", { room, kind: "goose-acp", endpoint: flags.serve, cwd: dir }, name));
+    }
     const pane = env.TMUX_PANE;
-    if (!pane) return { code: 1, out: "squad goose must run inside tmux (no $TMUX_PANE)" };
+    if (!pane) return { code: 1, out: "squad goose must run inside tmux (no $TMUX_PANE); or use --serve <url>" };
     const socket = env.TMUX ? env.TMUX.split(",")[0]! : null;
     // room.join is create-or-join, so this both makes the room (if new) and seats the goose member.
     const joined = await dumpRpc(await rpc("room.join", { room, pane, socket, kind: "goose" }, name));

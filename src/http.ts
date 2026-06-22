@@ -6,11 +6,19 @@ import * as groups from "./groups.ts";
 import * as msg from "./messages.ts";
 import { CrossChannelIdError } from "./messages.ts";
 import { deliverRoom } from "./deliver.ts";
+import { acpHandshake, acpPrompt, type FetchLike } from "./acp.ts";
 import { normalizeId } from "./types.ts";
 import { z } from "zod";
 
 export interface AppCfg { inboxPeek: number; }
-export interface AppDeps { db: Database; cfg: AppCfg; now?: () => number; }
+export interface AppDeps { db: Database; cfg: AppCfg; now?: () => number; fetchImpl?: FetchLike; }
+
+// Onboarding prelude sent to a freshly-handshaked goose-acp session (push-aware; identity + reply rule).
+const acpOnboarding = (id: string, room: string): string =>
+  `You are squad member "${id}" in room "${room}". You RECEIVE messages by push — squad delivers them to ` +
+  `you and a turn runs automatically; do NOT poll. First, run: export SQUAD_AGENT_ID=${id}  (so your ` +
+  `identity resolves). To post to the room, run from your shell: squad msg send ${room} "<text>" --as ${id}  ` +
+  `— no backticks or $(...) in <text> (your shell would run them). Keep messages short.`;
 
 const json = (data: unknown, status = 200) =>
   new Response(JSON.stringify(data), { status, headers: { "content-type": "application/json" } });
@@ -26,7 +34,7 @@ const P = {
   "agent.register": z.object({ id: z.string(), name: z.string().min(1), description: z.string().optional() }),
   "agent.rename": z.object({ to: z.string().min(1) }),
   "room.create": z.object({ room: z.string().min(1) }),
-  "room.join": z.object({ room: z.string().min(1), pane: z.string().nullable().optional(), socket: z.string().nullable().optional(), kind: z.enum(["claude", "goose"]).optional() }),
+  "room.join": z.object({ room: z.string().min(1), pane: z.string().nullable().optional(), socket: z.string().nullable().optional(), kind: z.enum(["claude", "goose", "goose-acp"]).optional(), endpoint: z.string().url().optional(), cwd: z.string().optional() }),
   "room.delete": z.object({ room: z.string().min(1) }),
   "member.add": z.object({ room: z.string().min(1), agent: z.string().min(1) }),
   "member.remove": z.object({ room: z.string().min(1), agent: z.string().min(1) }),
@@ -37,6 +45,7 @@ const P = {
 export function buildApp(deps: AppDeps): (req: Request) => Promise<Response> {
   const { db, cfg } = deps;
   const now = deps.now ?? (() => Date.now());
+  const acpFetch: FetchLike = deps.fetchImpl ?? fetch; // injectable for tests; real goose serve in prod
 
   return async function handle(req: Request): Promise<Response> {
     const url = new URL(req.url);
@@ -110,6 +119,15 @@ export function buildApp(deps: AppDeps): (req: Request) => Promise<Response> {
               const g = groups.createGroup(db, p.room); // create-or-join
               reg.registerAgent(db, { id: me, name: me });
               ch.addMember(db, g.channelId, me, false);
+              if (p.kind === "goose-acp") {
+                // ACP member: handshake a goose serve, store the connection/session, send an onboarding prelude.
+                if (!p.endpoint) return rerr(400, "goose-acp join requires endpoint (the goose serve base URL)");
+                const ids = await acpHandshake(p.endpoint, p.cwd ?? ".", acpFetch);
+                if (!ids) return rerr(503, `goose serve not reachable at ${p.endpoint}`);
+                ch.setMembershipAcp(db, g.channelId, me, p.endpoint, ids.connId, ids.sessionId);
+                await acpPrompt(p.endpoint, ids.connId, ids.sessionId, acpOnboarding(me, p.room), acpFetch); // best-effort
+                return ok({ joined: p.room, kind: "goose-acp", sessionId: ids.sessionId });
+              }
               ch.setMembershipPane(db, g.channelId, me, p.pane ?? null, p.socket ?? null, p.kind ?? "claude");
               return ok({ joined: p.room });
             }

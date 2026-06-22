@@ -2,9 +2,10 @@ import { z } from "zod";
 
 export type Role = "agent" | "system";
 export type Kind = "text" | "task" | "result" | "event";
-// How a pane member's TUI is read by the readiness gate (see src/pty.ts GATE). Both are tmux panes
-// delivered by send-keys; they differ only in idle/busy markers.
-export type MemberKind = "claude" | "goose";
+// Member delivery kind. `claude`/`goose` are tmux panes delivered by send-keys (differ only in the
+// pty.ts readiness markers; `goose` is pull-only). `goose-acp` is NOT a pane — it's an ACP session on a
+// `goose serve`, delivered by HTTP (see src/acp.ts), fully decoupled from the pane path.
+export type MemberKind = "claude" | "goose" | "goose-acp";
 
 export interface Message {
   id: string; channelId: string; seq: number; senderId: string; ts: number;

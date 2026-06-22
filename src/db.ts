@@ -46,4 +46,8 @@ function migrate(db: Database): void {
   try { db.exec("ALTER TABLE messages ADD COLUMN to_json TEXT"); } catch { /* column already exists */ }
   // Existing members predate kinds → default 'claude' (the original tmux/Claude pane member).
   try { db.exec("ALTER TABLE memberships ADD COLUMN kind TEXT NOT NULL DEFAULT 'claude'"); } catch { /* column already exists */ }
+  // goose-acp members carry an ACP serve endpoint + handshake ids instead of a pane (NULL for pane members).
+  try { db.exec("ALTER TABLE memberships ADD COLUMN endpoint TEXT"); } catch { /* column already exists */ }
+  try { db.exec("ALTER TABLE memberships ADD COLUMN connection_id TEXT"); } catch { /* column already exists */ }
+  try { db.exec("ALTER TABLE memberships ADD COLUMN session_id TEXT"); } catch { /* column already exists */ }
 }

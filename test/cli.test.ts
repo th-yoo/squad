@@ -252,6 +252,24 @@ test("squad goose honors GOOSE_BIN for the launched binary", async () => {
   expect(r.exec).toEqual(["/opt/goose/bin/goose", "session"]);
 });
 
+test("squad goose --serve sends a goose-acp room.join with endpoint+cwd, no exec", async () => {
+  const db = freshDb();
+  const app = buildApp({ db, cfg: { inboxPeek: 20 }, now: () => 1 });
+  const sent: any[] = [];
+  const spy = async (req: Request): Promise<Response> => {
+    if (req.method === "POST" && new URL(req.url).pathname === "/rpc") sent.push(JSON.parse(await req.clone().text()));
+    return app(req);
+  };
+  // ACP path needs no TMUX_PANE; the handler can't reach a real serve here, but we assert the wire RPC.
+  const r = await main(["goose", "gb", "room1", "/work", "--serve", "http://127.0.0.1:3284"], { SQUAD_SERVER_URL: "http://x" }, spy);
+  const join = sent.find((b) => b.method === "room.join")!;
+  expect(join.params.kind).toBe("goose-acp");
+  expect(join.params.endpoint).toBe("http://127.0.0.1:3284");
+  expect(join.params.cwd).toBe("/work");
+  expect(join.params.as).toBe("gb");
+  expect(r.exec).toBeUndefined(); // --serve does NOT launch goose session
+});
+
 test("squad goose is idempotent and never clobbers an existing .goosehints", async () => {
   const { runInPane } = harness();
   const dir = tmpDir();

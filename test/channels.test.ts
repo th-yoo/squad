@@ -70,8 +70,8 @@ test("recipientInfos excludes the sender and carries pane/socket/status", () => 
   const c = room(db, "r", ["a", "boss"]);
   const infos = ch.recipientInfos(db, c, "boss");
   expect(infos.map((i) => i.agentId)).toEqual(["a"]);
-  // freshly seated members have no pane and default online status + claude kind
-  expect(infos[0]).toEqual({ agentId: "a", pane: null, socket: null, status: "online", kind: "claude" });
+  // freshly seated members have no pane and default online status + claude kind (no ACP fields)
+  expect(infos[0]).toEqual({ agentId: "a", pane: null, socket: null, status: "online", kind: "claude", endpoint: null, connId: null, sessionId: null });
 });
 
 test("recipientInfos with empty exclude returns everyone", () => {
@@ -88,9 +88,33 @@ test("setMembershipPane registers pane/socket and agentForPane resolves online s
   ch.setMembershipPane(db, c, "a", "%5", "/tmp/sock");
   const infos = ch.recipientInfos(db, c, "");
   const a = infos.find((i) => i.agentId === "a")!;
-  expect(a).toEqual({ agentId: "a", pane: "%5", socket: "/tmp/sock", status: "online", kind: "claude" });
+  expect(a).toEqual({ agentId: "a", pane: "%5", socket: "/tmp/sock", status: "online", kind: "claude", endpoint: null, connId: null, sessionId: null });
   expect(ch.agentForPane(db, "%5")).toBe("a");
   expect(ch.agentForPane(db, "%99")).toBeNull();
+});
+
+test("setMembershipAcp seats a goose-acp member with endpoint + handshake ids (no pane)", () => {
+  const db = freshDb();
+  seed(db, ["gb"]);
+  const c = room(db, "r", ["gb"]);
+  ch.setMembershipAcp(db, c, "gb", "http://127.0.0.1:3284", "conn-1", "sess-1");
+  const gb = ch.recipientInfos(db, c, "").find((i) => i.agentId === "gb")!;
+  expect(gb.kind).toBe("goose-acp");
+  expect(gb.pane).toBeNull();
+  expect(gb.endpoint).toBe("http://127.0.0.1:3284");
+  expect(gb.connId).toBe("conn-1");
+  expect(gb.sessionId).toBe("sess-1");
+  expect(gb.status).toBe("online");
+});
+
+test("markMemberOffline flips a pane-less (goose-acp) member offline by (channel, agent)", () => {
+  const db = freshDb();
+  seed(db, ["gb"]);
+  const c = room(db, "r", ["gb"]);
+  ch.setMembershipAcp(db, c, "gb", "http://x", "conn", "sess");
+  expect(ch.recipientInfos(db, c, "").find((i) => i.agentId === "gb")!.status).toBe("online");
+  ch.markMemberOffline(db, c, "gb"); // markPaneOffline(null) would be a no-op; this targets the row
+  expect(ch.recipientInfos(db, c, "").find((i) => i.agentId === "gb")!.status).toBe("offline");
 });
 
 test("setMembershipPane records member kind (goose) and recipientInfos carries it", () => {

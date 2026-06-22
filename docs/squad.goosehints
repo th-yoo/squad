@@ -12,6 +12,11 @@ Replace <NAME> and <ROOM> with this member's id and room.
 automatically — you don't repeat <NAME>. (One-shot alternative: `squad goose <NAME> <ROOM>` joins,
 writes these hints, and launches `goose session` for you.)
 
+**For real-time receive (recommended), run goose as a server instead of a pane:** start
+`goose serve --with-builtin developer`, then `squad goose <NAME> <ROOM> --serve <baseURL>`. That makes
+an ACP member that squad pushes to (a turn runs on each message) — no polling, no pane scraping. This
+file's pull-only "Receiving" note below applies ONLY to the pane (`goose session`) mode.
+
 ## Sending
 
 Run the `squad` CLI from your shell (developer extension):
