@@ -1,7 +1,12 @@
 import { test, expect } from "bun:test";
+import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { freshDb } from "./helpers.ts";
 import { buildApp } from "../src/http.ts";
 import { main } from "../cli/squad.ts";
+
+const tmpDir = () => mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "squad-goose-"));
 
 // Drive the CLI through the in-process HTTP handler: fetchImpl = the app itself.
 function harness() {
@@ -202,4 +207,60 @@ test("unknown command → code 1", async () => {
   const r = await run(["frobnicate"]);
   expect(r.code).toBe(1);
   expect(r.out).toContain("unknown command");
+});
+
+test("join --goose marks the member kind goose (boolean flag, eats no token)", async () => {
+  const { db, runInPane } = harness();
+  const j = await runInPane(["join", "gus", "ops", "--goose"], "%5");
+  expect(j.code).toBe(0);
+  const row = db.query("SELECT kind FROM memberships WHERE agent_id=?").get("gus") as { kind: string };
+  expect(row.kind).toBe("goose");
+});
+
+test("squad goose requires a tmux pane", async () => {
+  const { run } = harness();
+  const r = await run(["goose", "goosebot", "room1", tmpDir()]); // no TMUX_PANE
+  expect(r.code).toBe(1);
+  expect(r.out).toContain("must run inside tmux");
+});
+
+test("squad goose joins (kind=goose), writes .goosehints, returns exec goose session", async () => {
+  const { db, runInPane, run } = harness();
+  const dir = tmpDir();
+  const r = await runInPane(["goose", "goosebot", "room1", dir], "%3");
+  expect(r.code).toBe(0);
+  expect(r.exec).toEqual(["goose", "session"]); // wrapper hands the pane to goose
+  // room created + goosebot seated as a goose-kind member
+  expect(await J(run(["room", "ls"]))).toEqual([{ name: "room1", members: ["goosebot"] }]);
+  const row = db.query("SELECT kind FROM memberships WHERE agent_id=?").get("goosebot") as { kind: string };
+  expect(row.kind).toBe("goose");
+  // parametrized .goosehints
+  const hints = readFileSync(join(dir, ".goosehints"), "utf8");
+  expect(hints).toContain('member "goosebot" in room "room1"');
+  expect(hints).toContain("squad msg send room1");
+  expect(hints).toContain("# squad-member:goosebot:room1");
+  expect(hints).toContain("No backticks"); // mirrors the 0.10.2 shell-substitution warning
+});
+
+test("squad goose honors GOOSE_BIN for the launched binary", async () => {
+  const db = freshDb();
+  const app = buildApp({ db, cfg: { inboxPeek: 20 }, now: () => 1 });
+  const r = await main(["goose", "g", "room1", tmpDir()],
+    { SQUAD_SERVER_URL: "http://x", TMUX_PANE: "%4", TMUX: "/s,0,1", GOOSE_BIN: "/opt/goose/bin/goose" },
+    (req) => app(req));
+  expect(r.code).toBe(0);
+  expect(r.exec).toEqual(["/opt/goose/bin/goose", "session"]);
+});
+
+test("squad goose is idempotent and never clobbers an existing .goosehints", async () => {
+  const { runInPane } = harness();
+  const dir = tmpDir();
+  writeFileSync(join(dir, ".goosehints"), "# my own hints\nkeep me\n");
+  await runInPane(["goose", "goosebot", "room1", dir], "%3");
+  const after1 = readFileSync(join(dir, ".goosehints"), "utf8");
+  expect(after1).toContain("keep me");                        // user content preserved
+  expect(after1).toContain("# squad-member:goosebot:room1");  // squad block appended
+  await runInPane(["goose", "goosebot", "room1", dir], "%3"); // re-run
+  const after2 = readFileSync(join(dir, ".goosehints"), "utf8");
+  expect(after2.match(/# squad-member:goosebot:room1/g)!.length).toBe(1); // no duplicate
 });

@@ -1,8 +1,8 @@
 import type { Database } from "bun:sqlite";
-import { normalizeId } from "./types.ts";
+import { normalizeId, type MemberKind } from "./types.ts";
 import { setCursor, setDelivered } from "./registry.ts";
 
-export interface RecipientInfo { agentId: string; pane: string | null; socket: string | null; status: string; }
+export interface RecipientInfo { agentId: string; pane: string | null; socket: string | null; status: string; kind: string; }
 
 export function maxSeq(db: Database, channelId: string): number {
   const r = db.query<{ next_seq: number }, [string]>(
@@ -23,11 +23,11 @@ export function addMember(db: Database, channelId: string, agentId: string, back
 
 /** Register/refresh the tmux pane of a member (room.join). Call addMember first so cursors are seeded;
  *  this UPSERT only sets pane/socket and flips the seat back online. */
-export function setMembershipPane(db: Database, channelId: string, agentId: string, pane: string | null, socket: string | null): void {
+export function setMembershipPane(db: Database, channelId: string, agentId: string, pane: string | null, socket: string | null, kind: MemberKind = "claude"): void {
   db.run(
-    `INSERT INTO memberships (channel_id, agent_id, pane, tmux_socket, status) VALUES (?, ?, ?, ?, 'online')
-     ON CONFLICT(channel_id, agent_id) DO UPDATE SET pane=excluded.pane, tmux_socket=excluded.tmux_socket, status='online'`,
-    [channelId, normalizeId(agentId), pane, socket]);
+    `INSERT INTO memberships (channel_id, agent_id, pane, tmux_socket, status, kind) VALUES (?, ?, ?, ?, 'online', ?)
+     ON CONFLICT(channel_id, agent_id) DO UPDATE SET pane=excluded.pane, tmux_socket=excluded.tmux_socket, status='online', kind=excluded.kind`,
+    [channelId, normalizeId(agentId), pane, socket, kind]);
 }
 
 /** pane → agent id, for CLI identity resolution (GET /whoami). A pane is agent-wide, so one online row. */
@@ -65,7 +65,7 @@ export function recipients(db: Database, channelId: string): string[] {
 /** Members of a room (excluding `excludeSenderId`; "" excludes nobody), with their pane/socket/status. */
 export function recipientInfos(db: Database, channelId: string, excludeSenderId: string): RecipientInfo[] {
   return db.query<any, [string, string]>(
-    `SELECT agent_id, pane, tmux_socket, status FROM memberships
+    `SELECT agent_id, pane, tmux_socket, status, kind FROM memberships
       WHERE channel_id=? AND agent_id != ?`).all(channelId, excludeSenderId)
-    .map((r) => ({ agentId: r.agent_id, pane: r.pane, socket: r.tmux_socket, status: r.status }));
+    .map((r) => ({ agentId: r.agent_id, pane: r.pane, socket: r.tmux_socket, status: r.status, kind: r.kind ?? "claude" }));
 }

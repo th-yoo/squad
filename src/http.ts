@@ -26,7 +26,7 @@ const P = {
   "agent.register": z.object({ id: z.string(), name: z.string().min(1), description: z.string().optional() }),
   "agent.rename": z.object({ to: z.string().min(1) }),
   "room.create": z.object({ room: z.string().min(1) }),
-  "room.join": z.object({ room: z.string().min(1), pane: z.string().nullable().optional(), socket: z.string().nullable().optional() }),
+  "room.join": z.object({ room: z.string().min(1), pane: z.string().nullable().optional(), socket: z.string().nullable().optional(), kind: z.enum(["claude", "goose"]).optional() }),
   "room.delete": z.object({ room: z.string().min(1) }),
   "member.add": z.object({ room: z.string().min(1), agent: z.string().min(1) }),
   "member.remove": z.object({ room: z.string().min(1), agent: z.string().min(1) }),
@@ -110,7 +110,7 @@ export function buildApp(deps: AppDeps): (req: Request) => Promise<Response> {
               const g = groups.createGroup(db, p.room); // create-or-join
               reg.registerAgent(db, { id: me, name: me });
               ch.addMember(db, g.channelId, me, false);
-              ch.setMembershipPane(db, g.channelId, me, p.pane ?? null, p.socket ?? null);
+              ch.setMembershipPane(db, g.channelId, me, p.pane ?? null, p.socket ?? null, p.kind ?? "claude");
               return ok({ joined: p.room });
             }
             case "msg.send": {

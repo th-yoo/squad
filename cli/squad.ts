@@ -1,15 +1,47 @@
 #!/usr/bin/env bun
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { join as pathJoin } from "node:path";
 
 type FetchLike = (req: Request) => Promise<Response>;
-interface CliEnv { SQUAD_SERVER_URL?: string; SQUAD_AGENT_ID?: string; TMUX_PANE?: string; TMUX?: string; }
-export interface CliResult { code: number; out: string }
+interface CliEnv { SQUAD_SERVER_URL?: string; SQUAD_AGENT_ID?: string; TMUX_PANE?: string; TMUX?: string; GOOSE_BIN?: string; }
+// `exec`, when set, tells the wrapper to hand the pane to this argv (used by `squad goose` → goose session).
+export interface CliResult { code: number; out: string; exec?: string[] }
+
+// Onboarding context block this verb writes for a goose member (compact runtime variant;
+// docs/squad.goosehints is the separate, fuller manual guide — they intentionally differ).
+// Idempotent + never clobbers: writes a MARKED block, so a re-run (or an existing user
+// .goosehints) is preserved.
+function writeGoosehints(dir: string, name: string, room: string): void {
+  const path = pathJoin(dir, ".goosehints");
+  const marker = `# squad-member:${name}:${room}`;
+  const block = [
+    marker,
+    "# Squad membership",
+    `You are squad member "${name}" in room "${room}".`,
+    `- Receive is PULL/manual (no real-time push yet): run  squad msg read ${room}  to get new messages.`,
+    `- Post with:  squad msg send ${room} "<text>"   (identity auto-resolves; else --as ${name})`,
+    "- No backticks or $(…) in <text> — your shell would run them; write plain prose.",
+    "- You are already joined; do NOT run `squad join` again. Keep messages short.",
+    `# end squad-member:${name}:${room}`,
+    "",
+  ].join("\n");
+  if (!existsSync(path)) { writeFileSync(path, block); return; }
+  const cur = readFileSync(path, "utf8");
+  if (cur.includes(marker)) return;                 // already onboarded for this name/room — no-op
+  writeFileSync(path, cur.replace(/\s*$/, "") + "\n\n" + block); // append, keep the user's content
+}
 
 function parseFlags(argv: string[]): { positional: string[]; flags: Record<string, string> } {
   const positional: string[] = []; const flags: Record<string, string> = {};
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i]!;
-    if (a.startsWith("--")) flags[a.slice(2)] = argv[++i] ?? "";
-    else positional.push(a);
+    if (a.startsWith("--")) {
+      const next = argv[i + 1];
+      // boolean flag (e.g. --goose) when nothing follows or the next token is another flag; no squad
+      // value starts with "--", so this never swallows a real value (--to a,b / --as id keep working).
+      if (next === undefined || next.startsWith("--")) flags[a.slice(2)] = "";
+      else flags[a.slice(2)] = argv[++i]!;
+    } else positional.push(a);
   }
   return { positional, flags };
 }
@@ -61,7 +93,27 @@ export async function main(
     const pane = env.TMUX_PANE;
     if (!pane) return { code: 1, out: "squad join must run inside tmux (no $TMUX_PANE); for send-only use --as <id>" };
     const socket = env.TMUX ? env.TMUX.split(",")[0]! : null;
-    return dumpRpc(await rpc("room.join", { room, pane, socket }, name));
+    // --goose: this pane runs `goose session` (vs the default claude TUI). Picks the readiness gate.
+    const kind = flags.goose !== undefined ? "goose" : "claude";
+    return dumpRpc(await rpc("room.join", { room, pane, socket, kind }, name));
+  }
+
+  // squad goose <name> <room> [dir] — one-command goose member: join (kind=goose), drop an
+  // onboarding .goosehints, then hand THIS pane to `goose session`. Send is real-time (squad CLI);
+  // RECEIVE is pull-only (`squad msg read`) until the goose-serve adapter — send-keys push to goose
+  // is disabled on purpose (kind=goose is uncalibrated in pty.ts), so no garbled mid-state injects.
+  if (noun === "goose") {
+    const name = positional[1], room = positional[2];
+    const dir = positional[3] ?? process.cwd();
+    if (!name || !room) return { code: 1, out: "usage: squad goose <name> <room> [dir]" };
+    const pane = env.TMUX_PANE;
+    if (!pane) return { code: 1, out: "squad goose must run inside tmux (no $TMUX_PANE)" };
+    const socket = env.TMUX ? env.TMUX.split(",")[0]! : null;
+    // room.join is create-or-join, so this both makes the room (if new) and seats the goose member.
+    const joined = await dumpRpc(await rpc("room.join", { room, pane, socket, kind: "goose" }, name));
+    if (joined.code !== 0) return joined; // join failed → surface it; do NOT launch goose
+    writeGoosehints(dir, name, room);
+    return { code: 0, out: "", exec: [env.GOOSE_BIN ?? "goose", "session"] }; // GOOSE_BIN overrides PATH lookup
   }
 
   if (noun === "room") {
@@ -155,6 +207,21 @@ if (import.meta.main) {
       waitMs: 5000, sleep: (ms) => new Promise((r) => setTimeout(r, ms)),
     });
     const res = await main(argv, { ...process.env, SQUAD_SERVER_URL: baseUrl }, (req) => fetch(req));
+    if (res.exec && res.code === 0) {
+      // Hand this pane over to the launched program (goose session), inheriting the TTY. Bun has no
+      // execvp, so we stay as a thin parent and just await the child. Ignore terminal signals here so
+      // Ctrl-C / SIGTERM reach the child TUI (which owns the raw-mode terminal) instead of killing us
+      // first — we exit only when the child does. (TTY raw-mode integrity to be verified on target.)
+      try {
+        process.on("SIGINT", () => {});
+        process.on("SIGTERM", () => {});
+        const child = Bun.spawn(res.exec, { stdin: "inherit", stdout: "inherit", stderr: "inherit" });
+        process.exit(await child.exited);
+      } catch {
+        process.stderr.write(`squad goose: cannot launch '${res.exec[0]}' (not on PATH? set GOOSE_BIN)\n`);
+        process.exit(127);
+      }
+    }
     process.stdout.write(res.out + "\n");
     process.exit(res.code);
   }

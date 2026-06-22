@@ -5,6 +5,7 @@ import * as ch from "../src/channels.ts";
 import * as groups from "../src/groups.ts";
 import { registerAgent, getDelivered } from "../src/registry.ts";
 import { appendMessage } from "../src/messages.ts";
+import type { MemberKind } from "../src/types.ts";
 
 // ---- fake injector factory --------------------------------------------------
 // deliver.ts speaks the pty port (inject/ready/alive), not tmux. A pane is described by
@@ -13,14 +14,16 @@ import { appendMessage } from "../src/messages.ts";
 interface Injected { pane: string; text: string; socket: string | null }
 interface FakeConfig {
   alive: Set<string>;  // pane ids that exist
-  busy?: Set<string>;  // pane ids whose box is NOT ready (busy/dirty) → ready()=false
+  busy?: Set<string>;  // DEFINITIVELY generating → ready()=false AND busy()=true (long backstop)
+  dirty?: Set<string>; // not-ready but NOT busy (stale/half-typed read) → ready()=false, busy()=false (short deadline)
 }
 
 function makeFake(cfg: FakeConfig) {
   const sends: Injected[] = [];
   const mk: MkInjector = (socket, pane) => ({
     inject(text) { sends.push({ pane, text, socket }); },
-    ready() { return !(cfg.busy?.has(pane)); },
+    ready() { return !(cfg.busy?.has(pane)) && !(cfg.dirty?.has(pane)); },
+    busy() { return !!cfg.busy?.has(pane); },
     alive() { return cfg.alive.has(pane); },
   });
   return { mk, sends };
@@ -30,7 +33,7 @@ function makeFake(cfg: FakeConfig) {
 
 function setup(opts: {
   room?: string;
-  members: Array<{ id: string; pane: string | null; socket?: string | null }>;
+  members: Array<{ id: string; pane: string | null; socket?: string | null; kind?: MemberKind }>;
 }) {
   const db = freshDb();
   const name = opts.room ?? "r";
@@ -38,10 +41,61 @@ function setup(opts: {
   for (const m of opts.members) {
     registerAgent(db, { id: m.id, name: m.id });
     ch.addMember(db, g.channelId, m.id, false);
-    if (m.pane) ch.setMembershipPane(db, g.channelId, m.id, m.pane, m.socket ?? null);
+    if (m.pane) ch.setMembershipPane(db, g.channelId, m.id, m.pane, m.socket ?? null, m.kind ?? "claude");
   }
   return { db, channelId: g.channelId };
 }
+
+// the injector factory receives each recipient's kind, so a goose member gets the goose gate.
+test("deliverRoom passes member kind to the injector factory", () => {
+  const { db, channelId } = setup({ members: [
+    { id: "s", pane: null },                  // sender (no pane)
+    { id: "c", pane: "%1" },                  // default claude
+    { id: "g", pane: "%2", kind: "goose" },
+  ]});
+  const kinds: Record<string, string | undefined> = {};
+  const mk: MkInjector = (_socket, pane, kind) => {
+    kinds[pane] = kind;
+    return { inject() {}, ready() { return true; }, busy() { return false; }, alive() { return true; } };
+  };
+  say(db, channelId, "s");
+  deliverRoom(db, channelId, "s", mk);
+  expect(kinds["%1"]).toBe("claude");   // calibrated kind → routed to the factory with its kind
+  expect(kinds["%2"]).toBeUndefined();  // goose is pull-only (uncalibrated) → skipped before the factory
+});
+
+// kind=goose is pull-only (no push gate): never pushed — not even by the deadline force — and its
+// watermark still advances, so the eventual goose-serve adapter delivers only new messages, not the
+// whole backlog. (Same skip path guards any unknown/corrupt kind too.)
+test("goose (pull-only) is never pushed, even past the deadline, but its watermark advances", () => {
+  const { db, channelId } = setup({ members: [
+    { id: "s", pane: null },
+    { id: "g", pane: "%2", kind: "goose" },
+    { id: "x", pane: "%3" }, // claude — a --to recipient, to exercise the invisible-tail path too
+  ]});
+  const fake = makeFake({ alive: new Set(["%2", "%3"]) });
+  const m = sayTo(db, channelId, "s", ["x"], "for-x"); // not visible to g
+  const future = () => m.ts + 999_999;                 // well past DEADLINE_MS
+  deliverRoom(db, channelId, "s", fake.mk, future);
+  flushAll(db, fake.mk, future);
+  expect(fake.sends.find((s) => s.pane === "%2")).toBeUndefined(); // unknown kind pushed nothing
+  expect(getDelivered(db, channelId, "g")).toBe(m.seq);           // yet caught up (no future flood)
+});
+
+// a DEFINITIVELY busy pane (model generating) is NOT force-injected past the short deadline — only
+// past the long busy backstop. This is the fix that stops mid-turn injection (which garbles goose).
+test("a busy pane is not force-injected within the busy backstop, only past it", () => {
+  const { db, channelId } = setup({ members: [
+    { id: "s", pane: null },
+    { id: "c", pane: "%1" },
+  ]});
+  const fake = makeFake({ alive: new Set(["%1"]), busy: new Set(["%1"]) });
+  const m = say(db, channelId, "s");
+  deliverRoom(db, channelId, "s", fake.mk, () => m.ts + 10_000); // past DEADLINE_MS (4s) but busy → still deferred
+  expect(fake.sends.length).toBe(0);                              // KEY: no mid-turn force
+  deliverRoom(db, channelId, "s", fake.mk, () => m.ts + 70_000); // past BUSY_DEADLINE_MS (60s) → backstop force
+  expect(fake.sends.length).toBe(1);
+});
 
 function say(db: any, channelId: string, senderId: string, text = "hi") {
   return appendMessage(db, {
@@ -126,16 +180,16 @@ test("busy (not-ready) pane that isn't overdue: no inject, delivered stays at 0"
   expect(getDelivered(db, channelId, "bob")).toBe(0);
 });
 
-test("(A′) an OVERDUE message is delivered even to a busy/not-ready pane (no silent stall)", () => {
+test("(A′) an OVERDUE message is delivered to a stale/dirty (not-busy) not-ready pane (no silent stall)", () => {
   const { db, channelId } = setup({ members: [{ id: "bob", pane: "%1" }] });
   const m = say(db, channelId, "alice", "urgent");
-  const fake = makeFake({ alive: new Set(["%1"]), busy: new Set(["%1"]) }); // never ready
+  const fake = makeFake({ alive: new Set(["%1"]), dirty: new Set(["%1"]) }); // not ready, but NOT busy
 
   // before the deadline → still deferred
   deliverRoom(db, channelId, "alice", fake.mk, () => m.ts + 1000);
   expect(fake.sends.length).toBe(0);
 
-  // past the deadline (>4s) → delivered regardless of ready()
+  // past the short deadline (>4s) → delivered (a stale read must not stall forever)
   deliverRoom(db, channelId, "alice", fake.mk, () => m.ts + 5000);
   expect(fake.sends.length).toBe(1);
   expect(fake.sends[0]!.text).toContain("urgent");
