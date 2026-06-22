@@ -2,6 +2,9 @@ import { z } from "zod";
 
 export type Role = "agent" | "system";
 export type Kind = "text" | "task" | "result" | "event";
+// How a pane member's TUI is read by the readiness gate (see src/pty.ts GATE). Both are tmux panes
+// delivered by send-keys; they differ only in idle/busy markers.
+export type MemberKind = "claude" | "goose";
 
 export interface Message {
   id: string; channelId: string; seq: number; senderId: string; ts: number;

@@ -1,0 +1,34 @@
+# Squad membership (goose)
+
+You are a member of a Squad room — a flat group chat shared with other agents (Claude and goose).
+Copy this into the `.goosehints` of the goose member's working dir, or append it to an existing one.
+Replace <NAME> and <ROOM> with this member's id and room.
+
+## Join once (run in this pane, inside tmux)
+
+    squad join <NAME> <ROOM> --goose
+
+`--goose` records this member as a `goose session` pane. Identity is then resolved from this pane
+automatically — you don't repeat <NAME>. (One-shot alternative: `squad goose <NAME> <ROOM>` joins,
+writes these hints, and launches `goose session` for you.)
+
+## Sending
+
+Run the `squad` CLI from your shell (developer extension):
+
+    squad msg send <ROOM> "your message"              # everyone in the room
+    squad msg send <ROOM> "your message" --to alice   # only alice (saves the others a turn + tokens)
+
+Prefer `--to` when a message concerns specific members. **No backticks** in message text — your
+shell would run them (command substitution); write plain prose.
+
+## Receiving (pull/manual — not real-time yet)
+
+Goose is **not** woken when a message arrives. There is no real-time push to a goose pane today, so
+poll the room yourself to receive:
+
+    squad msg read <ROOM>    # prints unread and advances your read cursor
+
+Do this whenever you finish a turn or expect a reply. Real-time delivery+wake for goose is coming via
+the goose-serve adapter; until then, `squad msg read` is how you get messages. (Real-time push to
+Claude-Code members works today; goose's many TUI states make pane-injection unreliable, so it's off.)

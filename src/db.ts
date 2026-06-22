@@ -23,6 +23,7 @@ function migrate(db: Database): void {
     CREATE TABLE IF NOT EXISTS memberships (
       channel_id TEXT, agent_id TEXT,
       pane TEXT, tmux_socket TEXT, status TEXT NOT NULL DEFAULT 'online',
+      kind TEXT NOT NULL DEFAULT 'claude',
       PRIMARY KEY (channel_id, agent_id)
     );
     CREATE TABLE IF NOT EXISTS messages (
@@ -41,6 +42,8 @@ function migrate(db: Database): void {
       PRIMARY KEY (channel_id, agent_id)
     );
   `);
-  // Idempotent upgrade for a pre-existing messages table (SQLite has no ADD COLUMN IF NOT EXISTS).
+  // Idempotent upgrades for pre-existing tables (SQLite has no ADD COLUMN IF NOT EXISTS).
   try { db.exec("ALTER TABLE messages ADD COLUMN to_json TEXT"); } catch { /* column already exists */ }
+  // Existing members predate kinds → default 'claude' (the original tmux/Claude pane member).
+  try { db.exec("ALTER TABLE memberships ADD COLUMN kind TEXT NOT NULL DEFAULT 'claude'"); } catch { /* column already exists */ }
 }

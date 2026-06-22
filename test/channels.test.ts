@@ -70,8 +70,8 @@ test("recipientInfos excludes the sender and carries pane/socket/status", () => 
   const c = room(db, "r", ["a", "boss"]);
   const infos = ch.recipientInfos(db, c, "boss");
   expect(infos.map((i) => i.agentId)).toEqual(["a"]);
-  // freshly seated members have no pane and default online status
-  expect(infos[0]).toEqual({ agentId: "a", pane: null, socket: null, status: "online" });
+  // freshly seated members have no pane and default online status + claude kind
+  expect(infos[0]).toEqual({ agentId: "a", pane: null, socket: null, status: "online", kind: "claude" });
 });
 
 test("recipientInfos with empty exclude returns everyone", () => {
@@ -88,9 +88,19 @@ test("setMembershipPane registers pane/socket and agentForPane resolves online s
   ch.setMembershipPane(db, c, "a", "%5", "/tmp/sock");
   const infos = ch.recipientInfos(db, c, "");
   const a = infos.find((i) => i.agentId === "a")!;
-  expect(a).toEqual({ agentId: "a", pane: "%5", socket: "/tmp/sock", status: "online" });
+  expect(a).toEqual({ agentId: "a", pane: "%5", socket: "/tmp/sock", status: "online", kind: "claude" });
   expect(ch.agentForPane(db, "%5")).toBe("a");
   expect(ch.agentForPane(db, "%99")).toBeNull();
+});
+
+test("setMembershipPane records member kind (goose) and recipientInfos carries it", () => {
+  const db = freshDb();
+  seed(db, ["g"]);
+  const c = room(db, "r", ["g"]);
+  ch.setMembershipPane(db, c, "g", "%8", null, "goose");
+  const g = ch.recipientInfos(db, c, "").find((i) => i.agentId === "g")!;
+  expect(g.kind).toBe("goose");
+  expect(g.pane).toBe("%8");
 });
 
 test("markPaneOffline flips status and removes the pane from agentForPane", () => {

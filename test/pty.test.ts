@@ -1,5 +1,5 @@
 import { test, expect } from "bun:test";
-import { tmuxInjector, type Run } from "../src/pty.ts";
+import { tmuxInjector, paneIdleEmpty, paneBusy, type Run } from "../src/pty.ts";
 
 // fake tmux runner: records every invocation, returns canned output per subcommand.
 function fakeRun(opts: { mode?: string; screen?: string; panes?: string } = {}) {
@@ -18,7 +18,7 @@ const sendKeys = (calls: string[][]) => calls.map((c) => (c[0] === "-S" ? c.slic
 
 test("inject: bracketed-paste text then Enter (no cancel when not in copy-mode)", () => {
   const { run, calls } = fakeRun({ mode: "0" });
-  tmuxInjector(null, "%1", run).inject("hello");
+  tmuxInjector(null, "%1", "claude", run).inject("hello");
   const sk = sendKeys(calls);
   const literal = sk.find((c) => c.includes("-l"))!;
   expect(literal[literal.indexOf("-l") + 1]).toBe("\x1b[200~hello\x1b[201~"); // wrapped in bracketed paste
@@ -28,7 +28,7 @@ test("inject: bracketed-paste text then Enter (no cancel when not in copy-mode)"
 
 test("inject: exits copy-mode BEFORE the paste when the pane is scrolled", () => {
   const { run, calls } = fakeRun({ mode: "1" });
-  tmuxInjector(null, "%1", run).inject("hi");
+  tmuxInjector(null, "%1", "claude", run).inject("hi");
   const sk = sendKeys(calls);
   const cancelIdx = sk.findIndex((c) => c.includes("cancel"));
   const pasteIdx = sk.findIndex((c) => c.includes("-l"));
@@ -36,16 +36,40 @@ test("inject: exits copy-mode BEFORE the paste when the pane is scrolled", () =>
   expect(cancelIdx).toBeLessThan(pasteIdx);
 });
 
-test("ready: true for an idle empty ❯ box; false when busy or non-empty", () => {
-  expect(tmuxInjector(null, "%1", fakeRun({ screen: "❯ \n  ← for agents" }).run).ready()).toBe(true);
-  expect(tmuxInjector(null, "%1", fakeRun({ screen: "❯ \n  esc to interrupt" }).run).ready()).toBe(false);
-  expect(tmuxInjector(null, "%1", fakeRun({ screen: "❯ half-typed\n  ← for agents" }).run).ready()).toBe(false);
+test("ready (claude): true for an idle empty ❯ box; false when busy or non-empty", () => {
+  expect(tmuxInjector(null, "%1", "claude", fakeRun({ screen: "❯ \n  ← for agents" }).run).ready()).toBe(true);
+  expect(tmuxInjector(null, "%1", "claude", fakeRun({ screen: "❯ \n  esc to interrupt" }).run).ready()).toBe(false);
+  expect(tmuxInjector(null, "%1", "claude", fakeRun({ screen: "❯ half-typed\n  ← for agents" }).run).ready()).toBe(false);
+});
+
+test("paneIdleEmpty: claude markers (pure, used for calibration)", () => {
+  expect(paneIdleEmpty("claude", "❯ \n  ← for agents")).toBe(true);     // idle, empty box
+  expect(paneIdleEmpty("claude", "❯ \n  esc to interrupt")).toBe(false); // busy marker present
+  expect(paneIdleEmpty("claude", "❯ half-typed")).toBe(false);          // box not empty
+  expect(paneIdleEmpty("claude", "no prompt here")).toBe(false);        // no box found
+});
+
+test("paneIdleEmpty/isCalibrated: goose is pull-only (no push gate) → always false, deliver.ts skips it", () => {
+  // kind=goose is intentionally uncalibrated; receive is pull-only until the goose-serve adapter.
+  expect(paneIdleEmpty("goose", "> Enter to send · Ctrl+J newline")).toBe(false);
+  expect(paneIdleEmpty("nonsense-kind", "❯ ")).toBe(false);
+});
+
+test("paneBusy: detects the claude generating marker; uncalibrated kinds (goose) are never 'busy'", () => {
+  expect(paneBusy("claude", "❯ \n  esc to interrupt")).toBe(true);
+  expect(paneBusy("claude", "❯ \n  ← for agents")).toBe(false);
+  expect(paneBusy("goose", "◒  X  (Ctrl+C to interrupt)")).toBe(false); // no GATE row → not consulted
+});
+
+test("tmuxInjector.busy reflects the captured screen (claude)", () => {
+  expect(tmuxInjector(null, "%1", "claude", fakeRun({ screen: "❯ \n  esc to interrupt" }).run).busy()).toBe(true);
+  expect(tmuxInjector(null, "%1", "claude", fakeRun({ screen: "❯ \n  ← for agents" }).run).busy()).toBe(false);
 });
 
 test("alive: reflects list-panes; socket is passed via -S", () => {
-  expect(tmuxInjector(null, "%1", fakeRun({ panes: "%1\n%2" }).run).alive()).toBe(true);
-  expect(tmuxInjector(null, "%9", fakeRun({ panes: "%1\n%2" }).run).alive()).toBe(false);
+  expect(tmuxInjector(null, "%1", "claude", fakeRun({ panes: "%1\n%2" }).run).alive()).toBe(true);
+  expect(tmuxInjector(null, "%9", "claude", fakeRun({ panes: "%1\n%2" }).run).alive()).toBe(false);
   const { run, calls } = fakeRun({ panes: "%1" });
-  tmuxInjector("/tmp/tmux-1000/default", "%1", run).alive();
+  tmuxInjector("/tmp/tmux-1000/default", "%1", "claude", run).alive();
   expect(calls[0]!.slice(0, 2)).toEqual(["-S", "/tmp/tmux-1000/default"]);
 });
