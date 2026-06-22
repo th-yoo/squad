@@ -110,21 +110,26 @@ test("deliverRoom routes goose-acp to the ACP fetch path and claude to mk", () =
   expect(calls[0]!.url).toBe("http://x/acp");
 });
 
-test("acpHandshake: initialize→Acp-Connection-Id, session/new→sessionId (with cwd + developer)", async () => {
+test("acpHandshake: initialize→conn header; session/new (202) → sessionId read off the SSE stream", async () => {
   const seen: string[] = [];
   const fake: FetchLike = (_url, init: any) => {
+    if (init?.method === "GET") { // SSE: carries the id:2 (session/new) response
+      const sse = new ReadableStream<Uint8Array>({ start(c) { c.enqueue(new TextEncoder().encode('data: {"jsonrpc":"2.0","result":{"sessionId":"s1"},"id":2}\n\n')); c.close(); } });
+      return Promise.resolve(new Response(sse, { status: 200, headers: { "content-type": "text/event-stream" } }));
+    }
     const body = JSON.parse(init.body); seen.push(body.method);
-    if (body.method === "initialize") return Promise.resolve(new Response("{}", { status: 200, headers: { "Acp-Connection-Id": "c1" } }));
+    if (body.method === "initialize") return Promise.resolve(new Response("{}", { status: 200, headers: { "acp-connection-id": "c1" } }));
     if (body.method === "session/new") {
       expect(body.params.cwd).toBe("/tmp/work");
+      expect(body.params.mcpServers).toEqual([]);              // REQUIRED by goose serve
       expect(body.params.meta.enabledExtensions[0].name).toBe("developer");
       expect(init.headers["Acp-Connection-Id"]).toBe("c1");
-      return Promise.resolve(new Response(JSON.stringify({ result: { sessionId: "s1" } }), { status: 200, headers: { "Acp-Session-Id": "s1" } }));
+      return Promise.resolve(new Response(null, { status: 202 })); // async; result comes over SSE
     }
     return Promise.resolve(new Response("{}", { status: 500 }));
   };
   expect(await acpHandshake("http://x", "/tmp/work", fake)).toEqual({ connId: "c1", sessionId: "s1" });
-  expect(seen).toEqual(["initialize", "session/new"]);
+  expect(seen).toEqual(["initialize", "session/new"]); // GET (SSE) is not a JSON-RPC POST
 });
 
 test("acpHandshake: returns null when goose serve is unreachable", async () => {

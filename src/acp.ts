@@ -27,8 +27,38 @@ const secretHeader = (): Record<string, string> => {
  *  deliverRoom/flushAll calls and a 1.5s flush can't double-fire a member whose POST is still pending. */
 const inFlightAcp = new Set<string>();
 
-/** Handshake a `goose serve`: initialize → Acp-Connection-Id; session/new(cwd, developer) → sessionId.
- *  Returns null on any failure (caller surfaces a clean error). Used at join time (http.ts). */
+/** Read an SSE byte stream for the JSON-RPC response with `id`, returning its result.sessionId (null if
+ *  the stream ends, errors, or that id carries an error). Cancels the reader when done. */
+async function sessionIdFromSse(body: ReadableStream<Uint8Array>, id: number): Promise<string | null> {
+  const reader = body.getReader(); const dec = new TextDecoder(); let buf = "";
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) return null;
+      buf += dec.decode(value, { stream: true });
+      let nl: number;
+      while ((nl = buf.indexOf("\n")) >= 0) {
+        const line = buf.slice(0, nl).trim(); buf = buf.slice(nl + 1);
+        if (!line.startsWith("data:")) continue;
+        try {
+          const msg = JSON.parse(line.slice(5).trim());
+          if (msg.id === id) return msg?.result?.sessionId ?? null; // matched response (result or error)
+        } catch { /* partial / non-JSON keepalive */ }
+      }
+    }
+  } finally { reader.cancel().catch(() => {}); }
+}
+
+/**
+ * Handshake a `goose serve` (calibrated against goose 1.38.0, NOT the researched shape):
+ *   1. POST initialize → `acp-connection-id` response header (synchronous).
+ *   2. session ops are SSE-driven: POST session/new returns 202 (empty) and its RESULT — incl. the
+ *      sessionId — streams over a GET /acp (Accept: text/event-stream) connection. So we open the SSE,
+ *      POST session/new {cwd, mcpServers:[], meta:{developer}} (mcpServers is REQUIRED), and read the
+ *      id:2 response off the stream, then close it.
+ * Transient SSE only — delivery (session/prompt) needs no live SSE (the turn runs server-side on the POST).
+ * Returns null on any failure (caller surfaces a clean error). Used at join time (http.ts).
+ */
 export async function acpHandshake(
   endpoint: string, cwd: string, fetchImpl: FetchLike = fetch,
 ): Promise<{ connId: string; sessionId: string } | null> {
@@ -40,16 +70,22 @@ export async function acpHandshake(
       signal: AbortSignal.timeout(ACP_TIMEOUT_MS),
     });
     if (!init.ok) return null;
-    const connId = init.headers.get("Acp-Connection-Id");
+    const connId = init.headers.get("acp-connection-id");
     if (!connId) return null;
-    const sess = await fetchImpl(`${endpoint}/acp`, {
-      method: "POST",
-      headers: { "content-type": "application/json", "Acp-Connection-Id": connId, ...secretHeader() },
-      body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "session/new", params: { cwd, meta: { enabledExtensions: [{ name: "developer", type: "platform" }] } } }),
+    const sse = await fetchImpl(`${endpoint}/acp`, {
+      method: "GET",
+      headers: { "Accept": "text/event-stream", "Acp-Connection-Id": connId, ...secretHeader() },
       signal: AbortSignal.timeout(ACP_TIMEOUT_MS),
     });
-    if (!sess.ok) return null;
-    const sessionId = ((await sess.json()) as any)?.result?.sessionId ?? sess.headers.get("Acp-Session-Id");
+    if (!sse.ok || !sse.body) return null;
+    const posted = fetchImpl(`${endpoint}/acp`, { // 202; the result streams on the SSE opened above
+      method: "POST",
+      headers: { "content-type": "application/json", "Acp-Connection-Id": connId, ...secretHeader() },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "session/new", params: { cwd, mcpServers: [], meta: { enabledExtensions: [{ name: "developer", type: "platform" }] } } }),
+      signal: AbortSignal.timeout(ACP_TIMEOUT_MS),
+    }).catch(() => undefined);
+    const sessionId = await sessionIdFromSse(sse.body, 2);
+    await posted; // drain the 202 (ignore)
     return sessionId ? { connId, sessionId } : null;
   } catch { return null; } // network/timeout
 }

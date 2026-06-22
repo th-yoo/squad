@@ -117,17 +117,19 @@ export function buildApp(deps: AppDeps): (req: Request) => Promise<Response> {
             case "room.join": {
               const p = P["room.join"].parse(params);
               const g = groups.createGroup(db, p.room); // create-or-join
-              reg.registerAgent(db, { id: me, name: me });
-              ch.addMember(db, g.channelId, me, false);
               if (p.kind === "goose-acp") {
-                // ACP member: handshake a goose serve, store the connection/session, send an onboarding prelude.
+                // ACP member: handshake a goose serve FIRST so a failure leaves no orphan member.
                 if (!p.endpoint) return rerr(400, "goose-acp join requires endpoint (the goose serve base URL)");
                 const ids = await acpHandshake(p.endpoint, p.cwd ?? ".", acpFetch);
                 if (!ids) return rerr(503, `goose serve not reachable at ${p.endpoint}`);
+                reg.registerAgent(db, { id: me, name: me });
+                ch.addMember(db, g.channelId, me, false);
                 ch.setMembershipAcp(db, g.channelId, me, p.endpoint, ids.connId, ids.sessionId);
-                await acpPrompt(p.endpoint, ids.connId, ids.sessionId, acpOnboarding(me, p.room), acpFetch); // best-effort
+                await acpPrompt(p.endpoint, ids.connId, ids.sessionId, acpOnboarding(me, p.room), acpFetch); // onboarding (best-effort)
                 return ok({ joined: p.room, kind: "goose-acp", sessionId: ids.sessionId });
               }
+              reg.registerAgent(db, { id: me, name: me });
+              ch.addMember(db, g.channelId, me, false);
               ch.setMembershipPane(db, g.channelId, me, p.pane ?? null, p.socket ?? null, p.kind ?? "claude");
               return ok({ joined: p.room });
             }

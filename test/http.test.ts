@@ -169,10 +169,14 @@ test("msg.send --to targets only listed recipients; broadcast reaches all", asyn
 function fakeGooseServe() {
   const methods: string[] = [];
   const fetchImpl = (_url: string, init: any) => {
+    if (init?.method === "GET") { // SSE stream carrying the id:2 session/new result
+      const sse = new ReadableStream<Uint8Array>({ start(c) { c.enqueue(new TextEncoder().encode('data: {"jsonrpc":"2.0","result":{"sessionId":"S1"},"id":2}\n\n')); c.close(); } });
+      return Promise.resolve(new Response(sse, { status: 200, headers: { "content-type": "text/event-stream" } }));
+    }
     const body = JSON.parse(init.body); methods.push(body.method);
-    if (body.method === "initialize") return Promise.resolve(new Response("{}", { status: 200, headers: { "Acp-Connection-Id": "C1" } }));
-    if (body.method === "session/new") return Promise.resolve(new Response(JSON.stringify({ result: { sessionId: "S1" } }), { status: 200, headers: { "Acp-Session-Id": "S1" } }));
-    if (body.method === "session/prompt") return Promise.resolve(new Response(JSON.stringify({ result: { stopReason: "endTurn" } }), { status: 200 }));
+    if (body.method === "initialize") return Promise.resolve(new Response("{}", { status: 200, headers: { "acp-connection-id": "C1" } }));
+    if (body.method === "session/new") return Promise.resolve(new Response(null, { status: 202 }));  // async; result via SSE
+    if (body.method === "session/prompt") return Promise.resolve(new Response(null, { status: 202 }));
     return Promise.resolve(new Response("{}", { status: 500 }));
   };
   return { fetchImpl, methods };
