@@ -30,6 +30,34 @@ Alt (macOS): `brew install block-goose-cli`.
 - `cargo install goose-cli` — decoy crate, **not** the real goose.
 - the `.deb` — that's the Desktop/Electron app, **no CLI**.
 
+## Switch models mid-session (OpenRouter)
+
+goose changes model **mid-conversation** with slash commands — first-class, backed by the ACP
+`session/set_model` call:
+
+| command | does |
+|---------|------|
+| `/models` | list available models |
+| `/model <id>` | switch the live session to `<id>` |
+| `/provider` | swap provider |
+
+**OpenRouter is the ideal backend:** one `OPENROUTER_API_KEY`, hundreds of models behind it, so
+`/model <id>` swaps among them with **no re-auth** — just name a different OpenRouter model id at runtime.
+
+Set the provider in `~/.config/goose/config.yaml`:
+```yaml
+GOOSE_PROVIDER: openrouter
+GOOSE_MODEL: anthropic/claude-opus-4.8   # any OpenRouter model id — the session default
+```
+Set the key (goes to goose's secret store, **not** the yaml):
+```bash
+goose configure        # → Providers → OpenRouter → paste key
+# or
+export OPENROUTER_API_KEY=sk-or-...
+```
+Then in-session: `/models` to see options, `/model openai/gpt-5.1` (or any OpenRouter id) to switch on
+the fly. Default = `GOOSE_MODEL`; `/model` overrides it for the live session only.
+
 ## Two ways to run a goose member
 
 | kind | how it runs | receive | when |
