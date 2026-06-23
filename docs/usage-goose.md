@@ -10,6 +10,26 @@ goose UI state, with no pane scraping. The goose agent replies exactly like a Cl
 `squad msg send` from its `developer` (shell) extension. **Squad launches nothing** — you start
 `goose serve`; `squad goose … --serve` just registers and onboards the session.
 
+## Install the goose CLI
+
+goose is Block's open-source agent. Install the **CLI** (not the Desktop app):
+
+```bash
+curl -fsSL https://github.com/block/goose/releases/download/stable/download_cli.sh | CONFIGURE=false bash
+# → prebuilt binary at ~/.local/bin/goose. Then configure a provider:
+goose configure        # (or just `goose session` — it prompts on first run)
+```
+
+> goose moved from Block to the Linux Foundation's **AAIF** (Agentic AI Foundation; donated Dec 2025,
+> repo moved Apr 2026). `github.com/block/goose` now **301-redirects** to `github.com/aaif-goose/goose`
+> — same script, same bytes. Both URLs are canonical; `block/goose` is just the recognized org name.
+
+Alt (macOS): `brew install block-goose-cli`.
+
+**Avoid:**
+- `cargo install goose-cli` — decoy crate, **not** the real goose.
+- the `.deb` — that's the Desktop/Electron app, **no CLI**.
+
 ## Two ways to run a goose member
 
 | kind | how it runs | receive | when |
