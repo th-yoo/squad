@@ -75,6 +75,15 @@ test("channelForCwd matches expanded workdir exactly", () => {
   expect(channelForCwd(cfg, "/Users/u/z2/meta-harness/sub")).toBeNull();
   expect(channelForCwd(cfg, "/elsewhere")).toBeNull();
 });
+
+test("invalid route entries are dropped, valid ones kept (room must be a squad id)", () => {
+  const raw = JSON.stringify({ channels: {
+    good: { room: "ok_room-1", workdir: "/w" },
+    bad: { room: "NOT VALID!", workdir: "/w" },   // violates squad's [a-z0-9_-]+ id pattern
+    worse: { room: "x" },                          // missing workdir
+  } });
+  expect(Object.keys(parseGatewayConfig(raw, HOME).channels)).toEqual(["good"]);
+});
 ```
 
 - [ ] **Step 2: Run test to verify it fails**
@@ -108,26 +117,29 @@ export type RenderAction =
 import { z } from "zod";
 import type { ChannelRoute, GatewayConfig } from "./types.ts";
 
-const Route = z.object({ room: z.string().min(1), workdir: z.string().min(1) });
+// room feeds squad's normalizeId/group name — enforce its pattern at config load, not at RPC time.
+const Route = z.object({ room: z.string().regex(/^[a-z0-9_-]+$/), workdir: z.string().min(1) });
 const Cfg = z.object({
   port: z.number().int().optional(),
   squadUrl: z.string().optional(),
   member: z.string().optional(),
   allowUsers: z.array(z.string()).optional(),
-  channels: z.record(Route).optional(),
+  channels: z.record(z.unknown()).optional(),
 });
 
 const expand = (p: string, home: string) => (p === "~" || p.startsWith("~/")) ? home + p.slice(1) : p;
 
-/** Parse the gateway config file body. null/invalid raw → safe empty config (gateway idles). */
+/** Parse the gateway config file body. Invalid raw → safe empty config; invalid routes → dropped. */
 export function parseGatewayConfig(raw: string | null, home: string): GatewayConfig {
   let j: unknown = {};
   if (raw !== null) { try { j = JSON.parse(raw); } catch { j = {}; } }
   const p = Cfg.safeParse(j);
   const c = p.success ? p.data : {};
   const channels: Record<string, ChannelRoute> = {};
-  for (const [name, r] of Object.entries(c.channels ?? {}))
-    channels[name] = { room: r.room, workdir: expand(r.workdir, home) };
+  for (const [name, r] of Object.entries(c.channels ?? {})) {
+    const v = Route.safeParse(r);
+    if (v.success) channels[name] = { room: v.data.room, workdir: expand(v.data.workdir, home) };
+  }
   return {
     port: c.port ?? 4321,
     squadUrl: c.squadUrl ?? "http://127.0.0.1:4319",
@@ -151,7 +163,7 @@ export function channelForCwd(cfg: GatewayConfig, cwd: string): string | null {
 - [ ] **Step 4: Run test to verify it passes**
 
 Run: `bun test test/gateway/config.test.ts`
-Expected: PASS (4 tests).
+Expected: PASS (5 tests).
 
 - [ ] **Step 5: Commit**
 
@@ -250,11 +262,13 @@ export async function readNew(path: string, offset: number): Promise<TailResult>
     if (size < from) from = 0;
     if (size === from) return { lines: [], offset: from };
     const buf = Buffer.alloc(size - from);
-    await fh.read(buf, 0, buf.length, from);
-    const lastNl = buf.lastIndexOf(0x0a);
+    // honor the actual bytesRead — a single read() is not guaranteed to fill the buffer
+    const { bytesRead } = await fh.read(buf, 0, buf.length, from);
+    const data = buf.subarray(0, bytesRead);
+    const lastNl = data.lastIndexOf(0x0a);
     if (lastNl === -1) return { lines: [], offset: from };
     const lines: unknown[] = [];
-    for (const l of buf.subarray(0, lastNl).toString("utf8").split("\n")) {
+    for (const l of data.subarray(0, lastNl).toString("utf8").split("\n")) {
       const t = l.trim();
       if (!t) continue;
       try { lines.push(JSON.parse(t)); } catch { /* torn or non-JSON line — skip */ }
@@ -667,7 +681,7 @@ git commit -m "feat(gateway): squad HTTP client (seat, send, joinPane, liveness)
 
 **Interfaces:**
 - Consumes: `type Run` from `src/pty.ts` (`(args: string[]) => { stdout: string; exitCode: number }`) — type-only import; production `Run` is defined locally here (4 lines), NOT imported from pty internals.
-- Produces: `tmuxRun: Run`; `sessionExists(run, session): boolean`; `spawnClaudeSession(run, session, workdir, claudeBin?): string` (returns pane id, throws on failure); `capturePane(run, session): string`; `waitForPrompt(run, session, timeoutMs, sleep): Promise<boolean>`.
+- Produces: `tmuxRun: Run`; `sessionExists(run, session): boolean`; `resolvePane(run, session): string` (first pane id of a session, throws if none); `spawnClaudeSession(run, session, workdir, claudeBin?): string` (returns pane id, throws on failure); `capturePane(run, session): string`; `waitForPrompt(run, session, timeoutMs, sleep): Promise<boolean>`.
 
 - [ ] **Step 1: Write the failing test**
 
@@ -744,14 +758,19 @@ export function sessionExists(run: Run, session: string): boolean {
   return run(["has-session", "-t", `=${session}`]).exitCode === 0;
 }
 
-/** Spawn `claude` detached in `workdir` as tmux session `session`; return its pane id. */
-export function spawnClaudeSession(run: Run, session: string, workdir: string, claudeBin = "claude"): string {
-  const r = run(["new-session", "-d", "-s", session, "-c", workdir, claudeBin]);
-  if (r.exitCode !== 0) throw new Error(`tmux new-session failed for ${session}: ${r.stdout}`);
+/** First pane id of an existing session (used to ADOPT unregistered sessions — never kill them). */
+export function resolvePane(run: Run, session: string): string {
   const p = run(["list-panes", "-t", `=${session}`, "-F", "#{pane_id}"]);
   const pane = p.stdout.trim().split("\n")[0] ?? "";
   if (p.exitCode !== 0 || !pane) throw new Error(`could not resolve pane id for ${session}`);
   return pane;
+}
+
+/** Spawn `claude` detached in `workdir` as tmux session `session`; return its pane id. */
+export function spawnClaudeSession(run: Run, session: string, workdir: string, claudeBin = "claude"): string {
+  const r = run(["new-session", "-d", "-s", session, "-c", workdir, claudeBin]);
+  if (r.exitCode !== 0) throw new Error(`tmux new-session failed for ${session}: ${r.stdout}`);
+  return resolvePane(run, session);
 }
 
 export function capturePane(run: Run, session: string): string {
@@ -863,7 +882,8 @@ Expected: FAIL — cannot resolve `../../src/gateway/slack.ts`.
 
 ```ts
 // src/gateway/slack.ts
-export interface InboundMsg { channelName: string; user: string; text: string; }
+/** Raw-enough inbound event: subtype/bot_id ride along so the shouldBridge policy can see them. */
+export interface InboundMsg { channelName: string; user: string; text: string; subtype?: string; bot_id?: string; }
 
 export interface SlackPort {
   start(): Promise<void>;
@@ -918,7 +938,7 @@ export function makeBoltSlack(botToken: string, appToken: string): SlackPort {
       app.event("message", async ({ event }: { event: any }) => {
         const name = nameById.get(event.channel);
         if (!name) return;
-        for (const cb of cbs) cb({ channelName: name, user: event.user ?? "", text: event.text ?? "" });
+        for (const cb of cbs) cb({ channelName: name, user: event.user ?? "", text: event.text ?? "", subtype: event.subtype, bot_id: event.bot_id });
       });
       await app.start();
       let cursor: string | undefined;
@@ -1085,19 +1105,20 @@ interface GatewayDeps {
 }
 createGateway(deps: GatewayDeps): {
   hookApp: (req: Request) => Promise<Response>;   // serve with Bun.serve in main
-  handleInbound(m: InboundMsg & { user: string }): Promise<void>;
+  handleInbound(m: InboundMsg): Promise<void>;
   pumpAll(): Promise<void>;                        // one tail-render-post pass over all bindings
   start(): Promise<void>;                          // slack.start + onMessage wiring + poll timer
   stop(): void;
 }
+gatewayMain(): Promise<void>                       // production bootstrap; dynamic-imported by cli (Task 10)
 ```
 
 Wiring rules (each is asserted by a test below):
 - Hook `SessionStart` with a mapped `cwd` + `transcript_path` → create binding; **offset starts at current file size** (never replay history). Re-registering a known session keeps its offset. Unmapped cwd → ignored.
 - Hook `Stop` → immediate `pump` of that session; then reset `toolLines`/`toolMsgTs` (next turn gets a fresh tool message).
 - Hook `Notification` on a bound session → post `🔔 ${message}` + last 30 lines of `capturePane` in a code fence.
-- `pump`: `readNew` → `renderLine` each → `text` actions posted via `chunkText`; `tool` actions appended to `toolLines`, posted once then `update`d in place. State saved after every pump/change.
-- Inbound: `shouldBridge` gate → `routeForChannel` → if no live pane member AND no tmux session: spawn, `waitForPrompt`, `joinPane` as `<room>-agent`; then `ensureSeat` + `send`. Spawn failure or prompt timeout → `slack.post` a `⚠️` line instead of throwing.
+- `pump`: `readNew` → `renderLine` each → `text` actions posted via `chunkText`; `tool` actions appended to `toolLines`, posted once then `update`d in place. **Post first, advance the offset last:** a Slack failure leaves the offset (and a restored tool-batch snapshot) untouched so the batch is retried next pump — duplicate beats dropped. `pumpAll` isolates per-binding failures. State saved after every successful pump/change.
+- Inbound: `shouldBridge` gate (full event incl. `subtype`/`bot_id`) → `routeForChannel` → if the room has no seated live pane: **no tmux session → spawn + `waitForPrompt` + `joinPane` as `<room>-agent`; tmux session exists but unregistered → ADOPT its pane (`resolvePane` + `joinPane`), never `kill-session`**; then `ensureSeat` + `send`. Spawn failure or prompt timeout → `slack.post` a `⚠️` line instead of throwing.
 
 - [ ] **Step 1: Write the failing integration test** (real squad `buildApp` in-process, fake Slack/Run/fs, temp transcript)
 
@@ -1161,7 +1182,7 @@ function harness(opts: { tmuxHasSession?: boolean } = {}) {
   return { gw, hook, transcript, slack, app, tmuxCalls, getState: () => stateRaw };
 }
 
-const inbound = (text: string, user = "U1", channelName = "cc-proj"): InboundMsg & { user: string } =>
+const inbound = (text: string, user = "U1", channelName = "cc-proj"): InboundMsg =>
   ({ channelName, user, text });
 
 test("inbound Slack message spawns tmux+claude, seats it in squad, and delivers the text", async () => {
@@ -1177,12 +1198,25 @@ test("inbound Slack message spawns tmux+claude, seats it in squad, and delivers 
   expect(msgs.map((m: any) => [m.senderId, m.content.text])).toEqual([["yoo", "run the tests"]]);
 });
 
-test("inbound from non-allowlisted user or unmapped channel is dropped", async () => {
+test("inbound from non-allowlisted user, unmapped channel, or message subtype is dropped", async () => {
   const { gw, app } = harness();
   await gw.handleInbound(inbound("hi", "U_EVIL"));
   await gw.handleInbound(inbound("hi", "U1", "random-channel"));
+  await gw.handleInbound({ ...inbound("hi"), subtype: "message_changed" }); // edit events must not re-inject
+  await gw.handleInbound({ ...inbound("hi"), bot_id: "B1" });
   const r = await app(new Request("http://x/groups/proj/messages?since=0"));
   expect(r.status).toBe(404); // room never created
+});
+
+test("existing unregistered tmux session is adopted — no new-session, no kill-session", async () => {
+  const { gw, app, tmuxCalls } = harness({ tmuxHasSession: true });
+  await gw.handleInbound(inbound("hello"));
+  expect(tmuxCalls.some((c) => c[0] === "new-session")).toBe(false);
+  expect(tmuxCalls.some((c) => c[0] === "kill-session")).toBe(false);
+  const members = (await (await app(new Request("http://x/groups/proj/members"))).json()) as any[];
+  expect(members.find((m: any) => m.agentId === "proj-agent")?.pane).toBe("%99999");
+  const msgs = (await (await app(new Request("http://x/groups/proj/messages?since=0"))).json()) as any[];
+  expect(msgs.map((m: any) => m.content.text)).toEqual(["hello"]);
 });
 
 test("SessionStart binds at EOF; appended turns are mirrored on pump; Stop resets the tool batch", async () => {
@@ -1221,6 +1255,19 @@ test("Notification posts 🔔 + pane snapshot", async () => {
   expect(slack.posts[0]!.text).toContain("🔔 Claude needs your permission to use Bash");
   expect(slack.posts[0]!.text).toContain("```");
   expect(slack.posts[0]!.text).toContain("❯");
+});
+
+test("Slack failure does not advance the offset — the turn is retried on the next pump", async () => {
+  const { gw, hook, transcript, slack } = harness();
+  await hook({ hook_event_name: "SessionStart", session_id: "s1", transcript_path: transcript, cwd: "/w/proj" });
+  appendFileSync(transcript, `{"type":"assistant","message":{"content":[{"type":"text","text":"retry me"}]}}\n`);
+  const realPost = slack.port.post.bind(slack.port);
+  let failOnce = true;
+  slack.port.post = async (c, t) => { if (failOnce) { failOnce = false; throw new Error("ratelimited"); } return realPost(c, t); };
+  await gw.pumpAll();                                    // failure is swallowed per-binding
+  expect(slack.posts).toEqual([]);
+  await gw.pumpAll();                                    // offset untouched → re-read and posted
+  expect(slack.posts.map((p) => p.text)).toEqual(["retry me"]);
 });
 
 test("state survives restart: offset persists so nothing is replayed", async () => {
@@ -1263,7 +1310,7 @@ import { readNew } from "./tail.ts";
 import { renderLine } from "./render.ts";
 import { buildHookApp, type HookEvent } from "./hookServer.ts";
 import { makeSquadClient, type SquadClient } from "./squadClient.ts";
-import { capturePane, sessionExists, spawnClaudeSession, tmuxRun, waitForPrompt } from "./spawn.ts";
+import { capturePane, resolvePane, sessionExists, spawnClaudeSession, tmuxRun, waitForPrompt } from "./spawn.ts";
 import { chunkText, makeBoltSlack, shouldBridge, type InboundMsg, type SlackPort } from "./slack.ts";
 import { parseState, serializeState, type GatewayState } from "./state.ts";
 
@@ -1291,25 +1338,37 @@ export function createGateway(deps: GatewayDeps) {
     let r;
     try { r = await readNew(b.transcriptPath, b.offset); } catch { return; } // transcript gone — keep binding, retry later
     if (r.offset === b.offset && r.lines.length === 0) return;
-    b.offset = r.offset;
-    for (const line of r.lines) {
-      for (const a of renderLine(line)) {
-        if (a.type === "text") {
-          for (const c of chunkText(a.text)) await slack.post(b.channel, c);
-          b.toolLines = []; b.toolMsgTs = null; // prose ends the current tool batch
-        } else {
-          b.toolLines.push(a.line);
-          const body = b.toolLines.join("\n");
-          if (b.toolMsgTs === null) b.toolMsgTs = await slack.post(b.channel, body);
-          else await slack.update(b.channel, b.toolMsgTs, body);
+    // Post FIRST, advance the offset LAST. A mid-batch Slack failure (rate limit, WSS blip) leaves
+    // the offset where it was, so the next pump re-reads and re-posts the batch — a duplicated
+    // message beats a silently dropped one in a mirror. Batch state snapshot restores the per-turn
+    // tool message so the retry doesn't double-append lines.
+    const snapshot = { toolLines: [...b.toolLines], toolMsgTs: b.toolMsgTs };
+    try {
+      for (const line of r.lines) {
+        for (const a of renderLine(line)) {
+          if (a.type === "text") {
+            for (const c of chunkText(a.text)) await slack.post(b.channel, c);
+            b.toolLines = []; b.toolMsgTs = null; // prose ends the current tool batch
+          } else {
+            b.toolLines.push(a.line);
+            const body = b.toolLines.join("\n");
+            if (b.toolMsgTs === null) b.toolMsgTs = await slack.post(b.channel, body);
+            else await slack.update(b.channel, b.toolMsgTs, body);
+          }
         }
       }
+    } catch (err) {
+      b.toolLines = snapshot.toolLines; b.toolMsgTs = snapshot.toolMsgTs; // offset untouched → retried
+      throw err;
     }
+    b.offset = r.offset;
     save();
   }
 
   async function pumpAll(): Promise<void> {
-    for (const id of Object.keys(state.bindings)) await pump(id);
+    for (const id of Object.keys(state.bindings)) {
+      try { await pump(id); } catch { /* one session's Slack failure must not starve the others */ }
+    }
   }
 
   // Awaited by buildHookApp — deterministic ordering (a Stop's pump completes before the hook
@@ -1326,9 +1385,11 @@ export function createGateway(deps: GatewayDeps) {
           save();
         }
       } else if (e.hook_event_name === "Stop") {
-        await pump(e.session_id);
-        const b = state.bindings[e.session_id];
-        if (b) { b.toolLines = []; b.toolMsgTs = null; save(); }
+        try { await pump(e.session_id); } finally {
+          // reset the batch even if the pump failed — the next turn must get a fresh ⚡ message
+          const b = state.bindings[e.session_id];
+          if (b) { b.toolLines = []; b.toolMsgTs = null; save(); }
+        }
       } else if (e.hook_event_name === "Notification") {
         const b = state.bindings[e.session_id];
         if (!b) return;
@@ -1339,15 +1400,19 @@ export function createGateway(deps: GatewayDeps) {
     } catch { /* mirroring is best-effort */ }
   }
 
-  async function handleInbound(m: InboundMsg & { user: string }): Promise<void> {
-    if (!shouldBridge({ user: m.user, text: m.text }, cfg.allowUsers)) return;
+  async function handleInbound(m: InboundMsg): Promise<void> {
+    if (!shouldBridge(m, cfg.allowUsers)) return; // whole event — subtype/bot_id filtering is live here
     const route = routeForChannel(cfg, m.channelName);
     if (!route) return;
     try {
-      const live = (await squad.hasPaneMember(route.room)) && sessionExists(run, route.room);
-      if (!live) {
-        const pane = spawnClaudeSession(run, route.room, route.workdir);
-        if (!(await waitForPrompt(run, route.room, deps.promptTimeoutMs, deps.sleep)))
+      const tmuxUp = sessionExists(run, route.room);
+      const seated = tmuxUp && (await squad.hasPaneMember(route.room));
+      if (!seated) {
+        // Session gone → spawn fresh (a stale-online squad row is fixed by the pane upsert).
+        // Session present but unregistered (manual start, daemon restart, dead-pane remnant) →
+        // ADOPT its pane. Never `kill-session` — the name may be a session the user started.
+        const pane = tmuxUp ? resolvePane(run, route.room) : spawnClaudeSession(run, route.room, route.workdir);
+        if (!tmuxUp && !(await waitForPrompt(run, route.room, deps.promptTimeoutMs, deps.sleep)))
           throw new Error(`claude in ${route.room} never reached its prompt`);
         await squad.joinPane(route.room, `${route.room}-agent`, pane, null);
       }
@@ -1372,8 +1437,11 @@ export function createGateway(deps: GatewayDeps) {
   };
 }
 
-// ---- production entrypoint: `squad gateway serve` execs this file ----
-if (import.meta.main) {
+// ---- production bootstrap ----
+// Exported so cli/squad.ts can run it via dynamic import — same pattern as `squad serve` importing
+// boot() — which also makes `squad gateway serve` work from the COMPILED binary (bun build --compile
+// bundles literal dynamic imports; an exec-by-source-path would break under /$bunfs).
+export async function gatewayMain(): Promise<void> {
   const home = process.env.SQUAD_HOME ?? `${process.env.HOME ?? homedir()}/.squad`;
   mkdirSync(home, { recursive: true });
   const cfgPath = `${home}/slack-gateway.json`;
@@ -1398,12 +1466,14 @@ if (import.meta.main) {
   await gw.start();
   console.log(`slack-gateway: hooks on 127.0.0.1:${cfg.port}, squad at ${cfg.squadUrl}, ${Object.keys(cfg.channels).length} channel(s)`);
 }
+
+if (import.meta.main) await gatewayMain();
 ```
 
 - [ ] **Step 4: Run tests to verify they pass**
 
 Run: `bun test test/gateway/gateway.test.ts`
-Expected: PASS (6 tests).
+Expected: PASS (8 tests).
 Then run: `bun test` — whole suite green.
 
 - [ ] **Step 5: Commit**
@@ -1418,58 +1488,68 @@ git commit -m "feat(gateway): wire slack↔squad↔transcript full-duplex gatewa
 ### Task 10: `squad gateway serve` subcommand + hooks + docs
 
 **Files:**
-- Modify: `cli/squad.ts` (add `gateway` noun in `main`, near the `goose` noun handling)
+- Modify: `cli/squad.ts` (wrapper intercept for `gateway serve` in the `import.meta.main` block, exactly like `serve`; usage stub in `main`)
 - Create: `hooks/gateway-post.sh`
 - Create: `docs/usage-gateway.md`
 - Test: `test/cli.test.ts` (append one test)
 
 **Interfaces:**
-- Consumes: `CliResult.exec` handoff (same mechanism `squad goose` uses — the wrapper execs the argv).
-- Produces: `squad gateway serve` → `{ code: 0, exec: ["bun", "run", "<repo>/src/gateway/index.ts"] }`.
+- Consumes: `gatewayMain` from `src/gateway/index.ts` (Task 9) via dynamic import.
+- Produces: `squad gateway serve` runs the gateway daemon in-process — from BOTH the dev `bun` shim and the compiled `bin/squad-*` binary (`bun build --compile` bundles literal dynamic imports; the existing `serve` verb uses this exact pattern, whereas exec-by-source-path would break under `/$bunfs`). `main(["gateway", …])` itself only ever returns the usage line — the real dispatch happens in the wrapper before `main` is called, mirroring `serve`.
 
 - [ ] **Step 1: Write the failing test** (append to `test/cli.test.ts`)
 
 ```ts
-test("gateway serve hands off to the gateway entrypoint via exec", async () => {
+test("gateway noun in main is a usage stub (serve is dispatched by the binary wrapper, like `serve`)", async () => {
   const { run } = harness();
-  const r = await run(["gateway", "serve"]);
-  expect(r.code).toBe(0);
-  expect(r.exec?.[0]).toBe("bun");
-  expect(r.exec?.[1]).toBe("run");
-  expect(r.exec?.[2]).toMatch(/src\/gateway\/index\.ts$/);
-});
-
-test("gateway with unknown verb errors with usage", async () => {
-  const { run } = harness();
-  const r = await run(["gateway", "wat"]);
-  expect(r.code).toBe(1);
-  expect(r.out).toContain("usage: squad gateway serve");
+  for (const argv of [["gateway"], ["gateway", "wat"], ["gateway", "serve"]]) {
+    const r = await run(argv);
+    expect(r.code).toBe(1);
+    expect(r.out).toContain("usage: squad gateway serve");
+  }
 });
 ```
 
 - [ ] **Step 2: Run test to verify it fails**
 
 Run: `bun test test/cli.test.ts`
-Expected: the two new tests FAIL (unknown noun path); existing tests PASS.
+Expected: the new test FAILS (unknown noun falls through to squad's generic error); existing tests PASS.
 
 - [ ] **Step 3: Implement the subcommand**
 
-In `cli/squad.ts`, inside `main`, after the `goose` noun block, add:
+In `cli/squad.ts`, two edits.
+
+(a) Inside `main`, after the `goose` noun block, add the stub (reached only when `main` is driven directly, e.g. by tests or `--as` scripting — the wrapper intercepts first in real use):
 
 ```ts
-  // squad gateway serve — run the slack-gateway daemon (separate process from the bus; see
-  // docs/superpowers/specs/2026-07-18-slack-gateway-design.md).
-  if (noun === "gateway") {
-    if (verb !== "serve") return { code: 1, out: "usage: squad gateway serve" };
-    const entry = new URL("../src/gateway/index.ts", import.meta.url).pathname;
-    return { code: 0, out: "", exec: ["bun", "run", entry] };
-  }
+  // squad gateway serve — slack-gateway daemon. Dispatched in the import.meta.main wrapper (same
+  // pattern as `serve`, so it works from the compiled binary); main only knows the usage line.
+  if (noun === "gateway") return { code: 1, out: "usage: squad gateway serve" };
 ```
+
+(b) In the `import.meta.main` block, extend the top dispatch:
+
+```ts
+if (import.meta.main) {
+  const argv = process.argv.slice(2);
+  if (argv[0] === "serve") {
+    const { boot } = await import("../src/index.ts");
+    const { loadConfig } = await import("../src/config.ts");
+    await boot(loadConfig());
+  } else if (argv[0] === "gateway" && argv[1] === "serve") {
+    // slack-gateway daemon: separate process from the bus by design (spec: two processes).
+    const { gatewayMain } = await import("../src/gateway/index.ts");
+    await gatewayMain();
+  } else {
+```
+
+(the existing `else` branch — `ensureServer` + `main` + exec handoff — is unchanged).
 
 - [ ] **Step 4: Run test to verify it passes**
 
 Run: `bun test test/cli.test.ts`
-Expected: PASS including the two new tests.
+Expected: PASS including the new test.
+Then run: `sh scripts/build-bin.sh && ./bin/squad-$(uname -s | tr A-Z a-z)-* gateway serve` (missing-token path) — expected output: `slack-gateway: SLACK_BOT_TOKEN and SLACK_APP_TOKEN are required`, exit 1. This proves the compiled-binary dispatch works (the reviewer-flagged failure mode). Note: bundling `@slack/bolt` grows the binary; acceptable.
 
 - [ ] **Step 5: Write the hook script**
 
