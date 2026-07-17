@@ -66,10 +66,14 @@ flowchart LR
 
 Components:
 
-- **`src/gateway/`** in the squad repo — a separate daemon (`bun run
-  src/gateway/index.ts`), a *client* of the squad server via its public HTTP
-  API. It does not import squad server internals (db, deliver); it may share
-  `types.ts`-level types.
+- **`src/gateway/`** in the squad repo — a separate daemon, a *client* of the
+  squad server via its public HTTP API. It does not import squad server
+  internals (db, deliver); it may share `types.ts`-level types. Same repo,
+  **two processes**: the bus must survive gateway restarts (token rotation,
+  Slack outages) and stay dependency-light (`@slack/bolt` lives only in the
+  gateway's import graph). Operationally it presents as one tool: launched via
+  a **`squad gateway serve`** CLI subcommand (mirroring `squad serve`), so one
+  binary supervises both long-running processes under launchd.
   - `slack.ts` — Bolt Socket Mode client (inbound events, outbound chat.write).
   - `routes.ts` — channel↔room/workdir mapping + user allowlist.
   - `hookServer.ts` — localhost HTTP listener for CC hook POSTs.
