@@ -75,11 +75,13 @@ Components:
   a **`squad gateway serve`** CLI subcommand (mirroring `squad serve`), so one
   binary supervises both long-running processes under launchd.
   - `slack.ts` — Bolt Socket Mode client (inbound events, outbound chat.write).
-  - `routes.ts` — channel↔room/workdir mapping + user allowlist.
+  - `config.ts` — config parsing + channel↔room/workdir routing + user allowlist.
+  - `types.ts` — shared gateway types.
   - `hookServer.ts` — localhost HTTP listener for CC hook POSTs.
   - `tail.ts` — transcript JSONL tailer (offset-tracked, per session).
   - `render.ts` — transcript events → Slack messages (pure; unit-tested).
-  - `spawn.ts` — spawn-if-missing: tmux session + squad room registration.
+  - `squadClient.ts` — thin client of squad's public HTTP API.
+  - `spawn.ts` — spawn-if-missing/adopt: tmux session + squad registration.
   - `state.ts` — small persisted state (bindings, transcript offsets).
 
 ## Config

@@ -12,7 +12,7 @@
 
 - Runtime: Bun; tests via `bun test` from repo root `/Users/yoo/z2/squad`.
 - Gateway code lives under `src/gateway/`; tests under `test/gateway/`.
-- Gateway MUST NOT import `src/db.ts`, `src/deliver.ts`, `src/http.ts`, `src/channels.ts`, `src/registry.ts` at runtime. Allowed: `src/types.ts` types, `type Run` from `src/pty.ts`. (Tests MAY import server modules to build an in-process squad app.)
+- Gateway MUST NOT import `src/db.ts`, `src/deliver.ts`, `src/http.ts`, `src/channels.ts`, `src/registry.ts` at runtime. Allowed: `src/types.ts` types, `type Run` from `src/pty.ts`, and `src/serverLifecycle.ts` (client-side bus discovery/auto-start plumbing, used by the CLI too). (Tests MAY import server modules to build an in-process squad app.)
 - Every external effect (fetch, tmux, fs, Slack, clock) is injected as a parameter with a production default, mirroring `cli/squad.ts` (`fetchImpl`) and `pty.ts` (`Run`).
 - Squad RPC identity rides in params as `as` (see `src/http.ts` P schemas). Default inbound member id: `yoo`. Member/agent ids must match `/^[a-z0-9_-]+$/` (`normalizeId`).
 - Hook listener binds `127.0.0.1` only. Default port 4321.
@@ -83,6 +83,8 @@ test("invalid route entries are dropped, valid ones kept (room must be a squad i
     worse: { room: "x" },                          // missing workdir
   } });
   expect(Object.keys(parseGatewayConfig(raw, HOME).channels)).toEqual(["good"]);
+  // member is a squad id too — invalid values fall back rather than 401 at RPC time
+  expect(parseGatewayConfig(JSON.stringify({ member: "Bad Id!" }), HOME).member).toBe("yoo");
 });
 ```
 
@@ -143,7 +145,8 @@ export function parseGatewayConfig(raw: string | null, home: string): GatewayCon
   return {
     port: c.port ?? 4321,
     squadUrl: c.squadUrl ?? "http://127.0.0.1:4319",
-    member: c.member ?? "yoo",
+    // member is a squad id too — an invalid one would only surface as an opaque 401 at RPC time
+    member: c.member && /^[a-z0-9_-]+$/.test(c.member) ? c.member : "yoo",
     allowUsers: c.allowUsers ?? [],
     channels,
   };
@@ -1270,6 +1273,21 @@ test("Slack failure does not advance the offset — the turn is retried on the n
   expect(slack.posts.map((p) => p.text)).toEqual(["retry me"]);
 });
 
+test("failed Stop pump keeps the tool batch — the retry updates the same ⚡ message, no fragmenting", async () => {
+  const { gw, hook, transcript, slack } = harness();
+  await hook({ hook_event_name: "SessionStart", session_id: "s1", transcript_path: transcript, cwd: "/w/proj" });
+  appendFileSync(transcript, `{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Bash","input":{"description":"Run tests"}}]}}\n`);
+  await gw.pumpAll(); // ⚡ message posted, toolMsgTs set
+  appendFileSync(transcript, `{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Edit","input":{"file_path":"/w/proj/a.ts"}}]}}\n`);
+  const realUpdate = slack.port.update.bind(slack.port);
+  let failOnce = true;
+  slack.port.update = async (c, ts, t) => { if (failOnce) { failOnce = false; throw new Error("blip"); } return realUpdate(c, ts, t); };
+  await hook({ hook_event_name: "Stop", session_id: "s1" }); // pump fails mid-flush; batch must survive
+  await gw.pumpAll();                                        // retry
+  expect(slack.posts.map((p) => p.text)).toEqual(["⚡ Bash: Run tests"]); // still ONE tool message
+  expect(slack.updates.map((u) => u.text)).toEqual(["⚡ Bash: Run tests\n⚡ Edit: /w/proj/a.ts"]);
+});
+
 test("state survives restart: offset persists so nothing is replayed", async () => {
   const h = harness();
   await h.hook({ hook_event_name: "SessionStart", session_id: "s1", transcript_path: h.transcript, cwd: "/w/proj" });
@@ -1303,6 +1321,7 @@ Expected: FAIL — cannot resolve `../../src/gateway/index.ts`.
 // src/gateway/index.ts
 import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
+import { ensureServer, homeFrom } from "../serverLifecycle.ts";
 import type { Run } from "../pty.ts";
 import type { GatewayConfig } from "./types.ts";
 import { channelForCwd, parseGatewayConfig, routeForChannel } from "./config.ts";
@@ -1351,7 +1370,8 @@ export function createGateway(deps: GatewayDeps) {
             b.toolLines = []; b.toolMsgTs = null; // prose ends the current tool batch
           } else {
             b.toolLines.push(a.line);
-            const body = b.toolLines.join("\n");
+            let body = b.toolLines.join("\n");
+            if (body.length > 3900) { b.toolLines = [a.line]; b.toolMsgTs = null; body = a.line; } // roll over at Slack's limit
             if (b.toolMsgTs === null) b.toolMsgTs = await slack.post(b.channel, body);
             else await slack.update(b.channel, b.toolMsgTs, body);
           }
@@ -1385,16 +1405,18 @@ export function createGateway(deps: GatewayDeps) {
           save();
         }
       } else if (e.hook_event_name === "Stop") {
-        try { await pump(e.session_id); } finally {
-          // reset the batch even if the pump failed — the next turn must get a fresh ⚡ message
+        // Reset the batch ONLY on success: a failed pump restored its pre-attempt snapshot so the
+        // retry can `update` the same ⚡ message — wiping here would fragment the turn into two.
+        try {
+          await pump(e.session_id);
           const b = state.bindings[e.session_id];
           if (b) { b.toolLines = []; b.toolMsgTs = null; save(); }
-        }
+        } catch { /* offset unadvanced — next pumpAll retries the flush */ }
       } else if (e.hook_event_name === "Notification") {
         const b = state.bindings[e.session_id];
         if (!b) return;
         const room = routeForChannel(cfg, b.channel)?.room ?? "";
-        const snap = capturePane(run, room).split("\n").slice(-30).join("\n").trim();
+        const snap = capturePane(run, room).split("\n").slice(-30).join("\n").trim().slice(-3000); // stay under Slack's limit
         await slack.post(b.channel, `🔔 ${e.message ?? "session needs attention"}\n\`\`\`\n${snap}\n\`\`\``);
       }
     } catch { /* mirroring is best-effort */ }
@@ -1419,7 +1441,8 @@ export function createGateway(deps: GatewayDeps) {
       await squad.ensureSeat(route.room);
       await squad.send(route.room, m.text);
     } catch (err) {
-      await slack.post(m.channelName, `⚠️ delivery failed: ${String((err as Error).message)}`);
+      // the fallback post can itself fail (bot not in channel, Slack outage) — nothing left to tell
+      try { await slack.post(m.channelName, `⚠️ delivery failed: ${String((err as Error).message)}`); } catch { /* swallowed */ }
     }
   }
 
@@ -1451,10 +1474,26 @@ export async function gatewayMain(): Promise<void> {
   if (!bot || !app) { console.error("slack-gateway: SLACK_BOT_TOKEN and SLACK_APP_TOKEN are required"); process.exit(1); }
   if (Object.keys(cfg.channels).length === 0) console.error(`slack-gateway: no channels mapped in ${cfgPath} — idling`);
 
+  // Auto-start the squad bus like every squad CLI invocation does (serverLifecycle is client-side
+  // plumbing, not server internals). Falls back to cfg.squadUrl if the bus can't come up — inbound
+  // sends then surface as ⚠️ replies until it does.
+  let squadUrl = cfg.squadUrl;
+  try {
+    squadUrl = await ensureServer(homeFrom(process.env), {
+      probe: async (port) => { try { return (await fetch(`http://127.0.0.1:${port}/health`)).ok; } catch { return false; } },
+      start: () => {
+        const compiled = import.meta.path.startsWith("/$bunfs");
+        const cmd = compiled ? [process.execPath, "serve"] : ["bun", new URL("../index.ts", import.meta.url).pathname];
+        Bun.spawn(cmd, { stdout: "ignore", stderr: "ignore", stdin: "ignore" }).unref();
+      },
+      waitMs: 5000, sleep: (ms) => new Promise((r) => setTimeout(r, ms)),
+    });
+  } catch (e) { console.error(`slack-gateway: squad bus not reachable (${String((e as Error).message)})`); }
+
   const gw = createGateway({
     cfg,
     slack: makeBoltSlack(bot, app),
-    squad: makeSquadClient(cfg.squadUrl, cfg.member),
+    squad: makeSquadClient(squadUrl, cfg.member),
     run: tmuxRun,
     loadStateRaw: () => (existsSync(statePath) ? readFileSync(statePath, "utf8") : null),
     saveStateRaw: (raw) => writeFileSync(statePath, raw),
@@ -1473,7 +1512,7 @@ if (import.meta.main) await gatewayMain();
 - [ ] **Step 4: Run tests to verify they pass**
 
 Run: `bun test test/gateway/gateway.test.ts`
-Expected: PASS (8 tests).
+Expected: PASS (9 tests).
 Then run: `bun test` — whole suite green.
 
 - [ ] **Step 5: Commit**
