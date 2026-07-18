@@ -22,7 +22,7 @@ function fakeSlack() {
   return { port, posts, updates };
 }
 
-function harness(opts: { tmuxHasSession?: boolean; promptAfterPolls?: number; approvalTimeoutMs?: number } = {}) {
+function harness(opts: { tmuxHasSession?: boolean; promptAfterPolls?: number; approvalTimeoutMs?: number; sessions?: Array<{ id: string; label: string }>; lastSession?: Record<string, string> } = {}) {
   const dir = mkdtempSync(join(tmpdir(), "gw-int-"));
   const transcript = join(dir, "t.jsonl");
   writeFileSync(transcript, "");
@@ -57,11 +57,12 @@ function harness(opts: { tmuxHasSession?: boolean; promptAfterPolls?: number; ap
     allowUsers: ["U1"],
     channels: { "cc-proj": { room: "proj", workdir: "/w/proj" } },
   }), "/Users/u");
-  let stateRaw: string | null = null;
+  let stateRaw: string | null = opts.lastSession ? JSON.stringify({ bindings: {}, lastSession: opts.lastSession }) : null;
   const gw = createGateway({
     cfg, slack: slack.port, run,
     loadStateRaw: () => stateRaw, saveStateRaw: (r) => { stateRaw = r; },
     sleep: async () => {}, pollMs: 1000, promptTimeoutMs: 1000, approvalTimeoutMs: opts.approvalTimeoutMs ?? 5000,
+    listSessions: () => opts.sessions ?? [],
   });
   const hook = (body: unknown) => gw.hookApp(new Request("http://x/hook", { method: "POST", body: JSON.stringify(body) }));
   return { gw, hook, transcript, slack, tmuxCalls, submitted, getState: () => stateRaw };
@@ -152,6 +153,56 @@ test("control commands: !help lists, !stop/!mode/!keys send raw keys (no prompt 
   expect(submitted).toEqual([]); // control commands never inject a prompt
 });
 
+test("!resume lists past sessions, and !resume <n> resumes that session id (kills any live pane first)", async () => {
+  const sessions = [{ id: "aaa", label: "07-18 15:25 · what files" }, { id: "bbb", label: "07-18 15:12 · fix bug" }];
+  const { gw, tmuxCalls, slack } = harness({ tmuxHasSession: true, sessions });
+  await gw.handleInbound(inbound("!resume"));
+  expect(slack.posts.at(-1)!.text).toContain("1. 07-18 15:25 · what files");
+  expect(slack.posts.at(-1)!.text).toContain("2. 07-18 15:12 · fix bug");
+  await gw.handleInbound(inbound("!resume 2"));
+  expect(tmuxCalls.some((c) => c[0] === "kill-session")).toBe(true); // no concurrent resume
+  const spawn = tmuxCalls.find((c) => c[0] === "new-session")!;
+  expect(spawn.slice(-2)).toEqual(["--resume", "bbb"]); // resumed the 2nd session's id
+  expect(slack.posts.at(-1)!.text).toContain("resumed session 2");
+});
+
+test("auto-continue: a spawn after restart resumes the room's last on-disk session", async () => {
+  const { gw, tmuxCalls } = harness({ lastSession: { proj: "prev123" }, sessions: [{ id: "prev123", label: "earlier" }] });
+  await gw.handleInbound(inbound("keep going"));
+  const spawn = tmuxCalls.find((c) => c[0] === "new-session")!;
+  expect(spawn.slice(-2)).toEqual(["--resume", "prev123"]); // resumed, not fresh
+});
+
+test("auto-continue is skipped when the last session is no longer on disk (spawns fresh)", async () => {
+  const { gw, tmuxCalls } = harness({ lastSession: { proj: "gone" }, sessions: [] });
+  await gw.handleInbound(inbound("hi"));
+  const spawn = tmuxCalls.find((c) => c[0] === "new-session")!;
+  expect(spawn.includes("--resume")).toBe(false); // fresh, since "gone" isn't listed
+});
+
+test("!mode cycles and reports the resulting mode from the pane footer", async () => {
+  // fake pane whose footer shows a mode line after BTab
+  const dir = "/w/proj";
+  let sess = true;
+  const posts: Array<{ channel: string; text: string }> = [];
+  const slackPort: SlackPort = {
+    async start() {}, async post(c, t) { posts.push({ channel: c, text: t }); return "1"; },
+    async update() {}, onMessage() {}, async ensureChannel(n) { return `C-${n}`; },
+  };
+  const run: Run = (a) => {
+    if (a[0] === "has-session") return { stdout: "", exitCode: sess ? 0 : 1 };
+    if (a[0] === "capture-pane") return { stdout: "…\n⏵⏵ auto-accept edits on · ? for shortcuts\n", exitCode: 0 };
+    return { stdout: "", exitCode: 0 };
+  };
+  const cfg = parseGatewayConfig(JSON.stringify({ allowUsers: ["U1"], channels: { "cc-proj": { room: "proj", workdir: dir } } }), "/Users/u");
+  const gw = createGateway({
+    cfg, slack: slackPort, run, loadStateRaw: () => null, saveStateRaw: () => {},
+    sleep: async () => {}, pollMs: 1000, promptTimeoutMs: 1000, approvalTimeoutMs: 50, listSessions: () => [],
+  });
+  await gw.handleInbound({ channelName: "cc-proj", user: "U1", text: "!mode" });
+  expect(posts.at(-1)!.text).toBe("🔀 ⏵⏵ auto-accept edits on");
+});
+
 test("control commands: !keys with no args and unknown !cmd explain, !stop with no session warns", async () => {
   const { gw, slack } = harness(); // no session
   await gw.handleInbound(inbound("!keys"));
@@ -235,7 +286,7 @@ test("state survives restart: offset persists so nothing is replayed", async () 
     slack: slack2.port,
     run: () => ({ stdout: "", exitCode: 1 }),
     loadStateRaw: () => h.getState(), saveStateRaw: () => {},
-    sleep: async () => {}, pollMs: 1000, promptTimeoutMs: 1000, approvalTimeoutMs: 50,
+    sleep: async () => {}, pollMs: 1000, promptTimeoutMs: 1000, approvalTimeoutMs: 50, listSessions: () => [],
   });
   await gw2.pumpAll();
   expect(slack2.posts).toEqual([]); // already-mirrored turn not repeated

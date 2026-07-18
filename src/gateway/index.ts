@@ -10,13 +10,15 @@ import { buildHookApp, type HookEvent } from "./hookServer.ts";
 import { capturePane, injectPrompt, sessionExists, spawnClaudeSession, tmuxRun, waitForPrompt } from "./spawn.ts";
 import { chunkText, makeBoltSlack, shouldBridge, type InboundMsg, type SlackPort } from "./slack.ts";
 import { parseState, serializeState, type GatewayState } from "./state.ts";
+import { listSessionsFs } from "./sessions.ts";
 
 const HELP_TEXT = [
   "*slack-gateway commands*",
   "`!help` — this list",
+  "`!resume` — list past sessions; `!resume <n>` continues one",
   "`!status` — post a snapshot of the current claude pane",
   "`!stop` (or `!esc`) — interrupt the current task (sends Esc)",
-  "`!mode` — cycle permission mode (Shift+Tab)",
+  "`!mode` — cycle permission mode (Shift+Tab), reports the new mode",
   "`!keys <k> …` — send raw keys, e.g. `!keys 1`, `!keys Down Down Enter`, `!keys C-c`",
   "",
   "Any message without `!` goes to claude as a prompt — including `/slash` commands and skills.",
@@ -33,6 +35,7 @@ export interface GatewayDeps {
   pollMs: number;
   promptTimeoutMs: number;
   approvalTimeoutMs: number; // how long a PreToolUse hook waits for a Slack y/n before defaulting to deny
+  listSessions(workdir: string): Array<{ id: string; label: string }>; // past CC sessions, most-recent-first
 }
 
 export function createGateway(deps: GatewayDeps) {
@@ -43,6 +46,8 @@ export function createGateway(deps: GatewayDeps) {
   // A gateway-spawned session's PreToolUse hook blocks here until the user answers y/n in that
   // channel (or the timeout denies). One outstanding approval per channel.
   const pendingApprovals = new Map<string, (d: "allow" | "deny") => void>();
+  // Last `!resume` listing per channel, so `!resume <n>` maps a number back to a session id.
+  const resumeLists = new Map<string, string[]>();
 
   async function pumpOnce(sessionId: string): Promise<void> {
     const b = state.bindings[sessionId];
@@ -130,12 +135,14 @@ export function createGateway(deps: GatewayDeps) {
       if (e.hook_event_name === "SessionStart" && e.transcript_path && e.cwd) {
         const channel = channelForCwd(cfg, e.cwd);
         if (!channel) return;
+        const room = routeForChannel(cfg, channel)?.room;
+        if (room) state.lastSession[room] = e.session_id; // remember the latest for auto-continue
         if (!state.bindings[e.session_id]) {
           let size = 0;
           try { size = statSync(e.transcript_path).size; } catch { /* not written yet */ }
           state.bindings[e.session_id] = { channel, transcriptPath: e.transcript_path, offset: size, toolLines: [], toolMsgTs: null };
-          save();
         }
+        save();
       } else if (e.hook_event_name === "Stop") {
         // Reset the batch ONLY on success: a failed pump restored its pre-attempt snapshot so the
         // retry can `update` the same ⚡ message — wiping here would fragment the turn into two.
@@ -158,7 +165,13 @@ export function createGateway(deps: GatewayDeps) {
     try {
       // Spawn if the session is gone; otherwise adopt whatever is there (a session the user started,
       // or a daemon-restart remnant) — never kill it. Injection targets the pane by session name.
-      if (!sessionExists(run, route.room)) spawnClaudeSession(run, route.room, route.workdir);
+      // Auto-continue: if this room had a prior session still on disk, resume it instead of starting
+      // fresh — so the conversation survives tmux/gateway/mac restarts.
+      if (!sessionExists(run, route.room)) {
+        const last = state.lastSession[route.room];
+        const resumable = last && deps.listSessions(route.workdir).some((s) => s.id === last);
+        spawnClaudeSession(run, route.room, route.workdir, resumable ? ["--resume", last!] : []);
+      }
       // Always wait for the idle input box before injecting: for a fresh spawn this clears trust +
       // startup; for an adopted session it avoids typing into a mid-generation turn.
       if (!(await waitForPrompt(run, route.room, deps.promptTimeoutMs, deps.sleep)))
@@ -185,27 +198,55 @@ export function createGateway(deps: GatewayDeps) {
   // `!`-prefixed control commands map to raw keystrokes, sent immediately (bypassing the idle-gate
   // and the inbound serialization chain) so they can interrupt or drive a busy TUI. Everything else
   // is a normal prompt. tmux key NAMES here (Escape/BTab/…), not `-l` literal text.
-  async function handleControl(room: string, channel: string, text: string): Promise<void> {
+  async function handleControl(route: ChannelRoute, channel: string, text: string): Promise<void> {
+    const room = route.room;
     const [cmd, ...args] = text.slice(1).trim().split(/\s+/);
     const c = (cmd ?? "").toLowerCase();
+    const noSession = `⚠️ no live \`${room}\` session yet — send a message to start one`;
     if (c === "help" || c === "") { await slack.post(channel, HELP_TEXT); return; }
+    if (c === "resume") {
+      if (args[0] && /^\d+$/.test(args[0])) { // pick one from the last listing
+        const ids = resumeLists.get(channel);
+        const n = parseInt(args[0], 10);
+        if (!ids || n < 1 || n > ids.length) { await slack.post(channel, "run `!resume` first to list, then `!resume <n>`"); return; }
+        const id = ids[n - 1]!;
+        if (sessionExists(run, room)) run(["kill-session", "-t", `=${room}`]); // no concurrent resume → corruption
+        spawnClaudeSession(run, room, route.workdir, ["--resume", id]);
+        if (!(await waitForPrompt(run, room, deps.promptTimeoutMs, deps.sleep))) { await slack.post(channel, "⚠️ resumed session didn't reach the prompt"); return; }
+        state.lastSession[room] = id; save();
+        await slack.post(channel, `▶️ resumed session ${n} — send a message to continue it`);
+        return;
+      }
+      const sessions = deps.listSessions(route.workdir); // list
+      if (!sessions.length) { await slack.post(channel, `no past sessions for \`${room}\``); return; }
+      resumeLists.set(channel, sessions.map((s) => s.id));
+      await slack.post(channel, [`*recent \`${room}\` sessions* — reply \`!resume <n>\`:`, ...sessions.map((s, i) => `${i + 1}. ${s.label}`)].join("\n"));
+      return;
+    }
     if (c === "status") {
-      if (!sessionExists(run, room)) { await slack.post(channel, `⚠️ no live \`${room}\` session yet — send a message to start one`); return; }
+      if (!sessionExists(run, room)) { await slack.post(channel, noSession); return; }
       const snap = capturePane(run, room).split("\n").slice(-30).join("\n").trim().slice(-3000);
       await slack.post(channel, `🖥 \`${room}\` pane:\n\`\`\`\n${snap}\n\`\`\``);
       return;
     }
-    // Resolve the keystrokes + confirmation first (usage/unknown errors need no live session).
+    if (c === "mode") {
+      if (!sessionExists(run, room)) { await slack.post(channel, noSession); return; }
+      run(["send-keys", "-t", room, "BTab"]);
+      await deps.sleep(250); // let the footer repaint
+      const line = capturePane(run, room).split("\n").map((l) => l.trim()).reverse()
+        .find((l) => /mode on|accept edits|bypass/i.test(l)) ?? "mode changed";
+      await slack.post(channel, `🔀 ${line.split("·")[0]!.trim()}`);
+      return;
+    }
+    // key commands (usage/unknown errors need no live session)
     let keys: string[] | null = null;
     let confirm = "";
     if (c === "stop" || c === "esc") { keys = ["Escape"]; confirm = "⏹ sent Esc — interrupting the current task"; }
-    else if (c === "mode") { keys = ["BTab"]; confirm = "🔀 cycled mode (Shift+Tab)"; }
     else if (c === "keys") {
       if (!args.length) { await slack.post(channel, "usage: `!keys <key> [key …]` — e.g. `!keys 1` or `!keys Down Enter`"); return; }
       keys = args; confirm = `⌨️ sent: ${args.join(" ")}`;
     } else { await slack.post(channel, `⚠️ unknown command \`!${cmd}\` — try \`!help\``); return; }
-    // Sending keys needs a live pane.
-    if (!sessionExists(run, room)) { await slack.post(channel, `⚠️ no live \`${room}\` session yet — send a message to start one`); return; }
+    if (!sessionExists(run, room)) { await slack.post(channel, noSession); return; }
     run(["send-keys", "-t", room, ...keys]);
     await slack.post(channel, confirm);
   }
@@ -215,8 +256,8 @@ export function createGateway(deps: GatewayDeps) {
     if (!shouldBridge(m, cfg.allowUsers)) return Promise.resolve(); // whole event — subtype/bot_id filtering is live here
     const route = routeForChannel(cfg, m.channelName);
     if (!route) return Promise.resolve();
-    // Control commands (!stop/!mode/!keys/!help) — raw keystrokes, immediate, no prompt injection.
-    if (m.text.trim().startsWith("!")) return handleControl(route.room, m.channelName, m.text.trim());
+    // Control commands (!help/!resume/!status/!mode/!stop/!keys) — immediate, no prompt injection.
+    if (m.text.trim().startsWith("!")) return handleControl(route, m.channelName, m.text.trim());
     // If a tool approval is pending on this channel, a bare y/n answers it (not a new prompt).
     const pending = pendingApprovals.get(m.channelName);
     if (pending) {
@@ -272,6 +313,7 @@ export async function gatewayMain(): Promise<void> {
     pollMs: 1000,
     promptTimeoutMs: 15_000,
     approvalTimeoutMs: 240_000, // 4 min to answer a tool-approval in Slack before it auto-denies
+    listSessions: (workdir) => listSessionsFs(process.env.HOME ?? homedir(), workdir),
   });
   Bun.serve({ hostname: "127.0.0.1", port: cfg.port, fetch: gw.hookApp, idleTimeout: 0 });
   await gw.start();

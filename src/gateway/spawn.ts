@@ -24,8 +24,8 @@ export function resolvePane(run: Run, session: string): string {
  * shim relays tool prompts to Slack ONLY here — a user's own interactive claude (adopted, or started
  * by hand in a mapped dir) lacks the marker and keeps approving tools in its own pane.
  */
-export function spawnClaudeSession(run: Run, session: string, workdir: string, claudeBin = "claude"): string {
-  const r = run(["new-session", "-d", "-s", session, "-c", workdir, "-e", "SLACK_GATEWAY_SESSION=1", claudeBin]);
+export function spawnClaudeSession(run: Run, session: string, workdir: string, claudeArgs: string[] = [], claudeBin = "claude"): string {
+  const r = run(["new-session", "-d", "-s", session, "-c", workdir, "-e", "SLACK_GATEWAY_SESSION=1", claudeBin, ...claudeArgs]);
   if (r.exitCode !== 0) throw new Error(`tmux new-session failed for ${session}: ${r.stdout}`);
   return resolvePane(run, session);
 }

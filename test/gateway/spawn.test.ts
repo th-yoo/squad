@@ -20,9 +20,15 @@ test("spawnClaudeSession creates detached session in workdir and returns the pan
     "new-session": { stdout: "", exitCode: 0 },
     "list-panes": { stdout: "%7\n", exitCode: 0 },
   });
-  expect(spawnClaudeSession(run, "meta-harness", "/w", "claude")).toBe("%7");
+  expect(spawnClaudeSession(run, "meta-harness", "/w")).toBe("%7");
   expect(calls[0]).toEqual(["new-session", "-d", "-s", "meta-harness", "-c", "/w", "-e", "SLACK_GATEWAY_SESSION=1", "claude"]);
   expect(calls[1]).toEqual(["list-panes", "-t", "=meta-harness", "-F", "#{pane_id}"]);
+});
+
+test("spawnClaudeSession appends extra claude args (e.g. --resume) after the binary", () => {
+  const { run, calls } = fakeRun({ "new-session": { stdout: "", exitCode: 0 }, "list-panes": { stdout: "%7\n", exitCode: 0 } });
+  spawnClaudeSession(run, "proj", "/w", ["--resume", "abc"]);
+  expect(calls[0]).toEqual(["new-session", "-d", "-s", "proj", "-c", "/w", "-e", "SLACK_GATEWAY_SESSION=1", "claude", "--resume", "abc"]);
 });
 
 test("spawnClaudeSession throws when tmux fails or pane can't be resolved", () => {

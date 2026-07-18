@@ -74,13 +74,19 @@ directly, and mirrors via the transcript.
 | Command | Effect |
 |---|---|
 | `!help` | list the commands |
+| `!resume` | list this project's past sessions; `!resume <n>` continues one |
 | `!status` | post a snapshot of the current claude pane |
 | `!stop` (or `!esc`) | interrupt the current task (sends `Esc`) |
-| `!mode` | cycle permission mode (`Shift+Tab`) |
+| `!mode` | cycle permission mode (`Shift+Tab`), reports the resulting mode |
 | `!keys <k> …` | send raw tmux keys — e.g. `!keys 1`, `!keys Down Down Enter`, `!keys C-c` |
 
 Anything without a leading `!` is sent to claude as a prompt — including `/slash` commands and skills
 (`/compact`, `/context`, "use the systematic-debugging skill", etc.).
+
+**Auto-continue:** the gateway remembers each room's most recent session, so if the tmux pane, the
+gateway, or the mac restarts, the next message resumes that conversation (`claude --resume`) instead
+of starting fresh — as long as the session is still on disk and no pane is currently open (resuming a
+live session would corrupt its transcript, so `!resume <n>` kills any open pane first).
 
 ## Smoke checklist (manual)
 
