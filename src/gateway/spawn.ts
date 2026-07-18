@@ -87,6 +87,11 @@ const TRUST_DIALOG = /trust this folder|Yes, I trust/i;
 // so an empty box alone does NOT mean "ready to submit". (Calibrated like squad's pty.ts busy-gate.)
 export const BUSY_MARKER = /esc to interrupt|Synthesizing…|Compacting|Cancelling/i;
 
+/** claude is mid-generation (running a tool / thinking). */
+export function isBusy(screen: string): boolean {
+  return BUSY_MARKER.test(screen);
+}
+
 /**
  * Ready to inject = an input box is present (empty OR holding stale text — injectPrompt clears it
  * with C-u first, so it must NOT require an empty box or a leftover message deadlocks every future

@@ -22,7 +22,7 @@ function fakeSlack() {
   return { port, posts, updates };
 }
 
-function harness(opts: { tmuxHasSession?: boolean; promptAfterPolls?: number; approvalTimeoutMs?: number; sessions?: Array<{ id: string; label: string }>; lastSession?: Record<string, string>; prompts?: string[] } = {}) {
+function harness(opts: { tmuxHasSession?: boolean; promptAfterPolls?: number; busyPolls?: number; approvalTimeoutMs?: number; sessions?: Array<{ id: string; label: string }>; lastSession?: Record<string, string>; prompts?: string[] } = {}) {
   const dir = mkdtempSync(join(tmpdir(), "gw-int-"));
   const transcript = join(dir, "t.jsonl");
   writeFileSync(transcript, "");
@@ -46,9 +46,10 @@ function harness(opts: { tmuxHasSession?: boolean; promptAfterPolls?: number; ap
     }
     if (args[0] === "capture-pane") {
       capturePaneCalls++;
-      // promptAfterPolls simulates a claude TUI that takes a few polls to reach its ❯ box — gives
-      // concurrency tests a deterministic warm-up window (default 0 = ready immediately).
-      if (capturePaneCalls <= (opts.promptAfterPolls ?? 0)) return { stdout: "starting…\n", exitCode: 0 };
+      // busyPolls simulates claude mid-task (box shown + 'esc to interrupt'); promptAfterPolls
+      // simulates a blank warm-up. Both default 0 = ready immediately.
+      if (capturePaneCalls <= (opts.busyPolls ?? 0)) return { stdout: `working\n❯ ${boxText}\n  esc to interrupt\n`, exitCode: 0 };
+      if (capturePaneCalls <= (opts.busyPolls ?? 0) + (opts.promptAfterPolls ?? 0)) return { stdout: "starting…\n", exitCode: 0 };
       return { stdout: `welcome\n❯ ${boxText}\n`, exitCode: 0 }; // empty box → READY_BOX; filled → activeBox holds text
     }
     return { stdout: "", exitCode: 1 };
@@ -90,6 +91,13 @@ test("inbound from non-allowlisted user, unmapped channel, or message subtype is
   await gw.handleInbound({ ...inbound("hi"), bot_id: "B1" });
   expect(submitted).toEqual([]);                                  // nothing injected
   expect(tmuxCalls.some((c) => c[0] === "new-session")).toBe(false); // and no session spawned
+});
+
+test("a message sent while claude is busy posts a ⏳ queued notice, then delivers once idle", async () => {
+  const { gw, slack, submitted } = harness({ tmuxHasSession: true, busyPolls: 3 });
+  await gw.handleInbound(inbound("do the thing"));
+  expect(slack.posts.some((p) => p.text.includes("⏳") && p.text.includes("queued"))).toBe(true);
+  expect(submitted).toEqual(["do the thing"]); // still delivered after the busy window
 });
 
 test("existing unregistered tmux session is adopted — no new-session, no kill-session", async () => {

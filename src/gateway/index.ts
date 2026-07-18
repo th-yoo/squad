@@ -7,7 +7,7 @@ import { channelForCwd, parseGatewayConfig, routeForChannel } from "./config.ts"
 import { readNew } from "./tail.ts";
 import { renderLine, summarizeToolUse } from "./render.ts";
 import { buildHookApp, type HookEvent } from "./hookServer.ts";
-import { capturePane, injectPrompt, sessionExists, spawnClaudeSession, tmuxRun, waitForPrompt } from "./spawn.ts";
+import { capturePane, injectPrompt, isBusy, sessionExists, spawnClaudeSession, tmuxRun, waitForPrompt } from "./spawn.ts";
 import { chunkText, makeBoltSlack, shouldBridge, type InboundMsg, type SlackPort } from "./slack.ts";
 import { parseState, serializeState, type GatewayState } from "./state.ts";
 import { listSessionsFs, sessionPromptsFs } from "./sessions.ts";
@@ -179,6 +179,10 @@ export function createGateway(deps: GatewayDeps) {
         const resumable = last && deps.listSessions(route.workdir).some((s) => s.id === last);
         spawnClaudeSession(run, route.room, route.workdir, resumable ? ["--resume", last!] : []);
       }
+      // If claude is mid-task, the message isn't entered yet — it waits for the turn to finish. Tell
+      // the user so it doesn't look lost (once; the mirrored output shows when it actually runs).
+      if (isBusy(capturePane(run, route.room)))
+        await slack.post(m.channelName, "⏳ claude is working — your message is queued and will run when the current task finishes");
       // Wait for claude to be idle at its input box before injecting: for a fresh spawn this rides out
       // startup (incl. MCP-server loading) and any trust dialog; for an adopted session it avoids
       // typing into a mid-generation turn.
