@@ -180,3 +180,18 @@ test("state survives restart: offset persists so nothing is replayed", async () 
   await gw2.pumpAll();
   expect(slack2.posts).toEqual([]); // already-mirrored turn not repeated
 });
+
+test("concurrent pumps on one session serialize — no duplicate posts", async () => {
+  const { gw, hook, transcript, slack } = harness();
+  await hook({ hook_event_name: "SessionStart", session_id: "s1", transcript_path: transcript, cwd: "/w/proj" });
+  appendFileSync(transcript, `{"type":"assistant","message":{"content":[{"type":"text","text":"only once"}]}}\n`);
+  let release!: () => void;
+  const gate = new Promise<void>((r) => { release = r; });
+  const realPost = slack.port.post.bind(slack.port);
+  slack.port.post = async (c, t) => { await gate; return realPost(c, t); };
+  const p1 = gw.pumpAll();
+  const p2 = gw.pumpAll(); // second pass starts while the first is blocked inside slack.post
+  release();
+  await Promise.all([p1, p2]);
+  expect(slack.posts.map((p) => p.text)).toEqual(["only once"]);
+});

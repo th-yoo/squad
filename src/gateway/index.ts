@@ -31,7 +31,7 @@ export function createGateway(deps: GatewayDeps) {
   const save = () => deps.saveStateRaw(serializeState(state));
   let timer: ReturnType<typeof setInterval> | null = null;
 
-  async function pump(sessionId: string): Promise<void> {
+  async function pumpOnce(sessionId: string): Promise<void> {
     const b = state.bindings[sessionId];
     if (!b) return;
     let r;
@@ -63,6 +63,22 @@ export function createGateway(deps: GatewayDeps) {
     }
     b.offset = r.offset;
     save();
+  }
+
+  // One in-flight pump per session, chained rather than dropped: a timer-driven pumpAll and a
+  // Stop/Notification-hook pump for the SAME session can otherwise both be suspended mid-`await
+  // slack.post/update`, reading the same b.offset and interleaving toolLines/toolMsgTs/offset
+  // mutations — duplicated or corrupted tool messages. Queuing each call behind the session's
+  // pending promise makes pumpOnce runs strictly serial while still giving every caller the
+  // settled result (including a rethrown pumpOnce error, which the Stop handler depends on).
+  const pumping = new Map<string, Promise<void>>();
+  function pump(sessionId: string): Promise<void> {
+    const prev = pumping.get(sessionId) ?? Promise.resolve();
+    const next = prev.catch(() => {}).then(() => pumpOnce(sessionId));
+    const settled = next.finally(() => { if (pumping.get(sessionId) === settled) pumping.delete(sessionId); });
+    pumping.set(sessionId, settled);
+    settled.catch(() => {}); // next's rejection is delivered to callers via the returned promise; settled must not surface as unhandled
+    return next;
   }
 
   async function pumpAll(): Promise<void> {
@@ -183,7 +199,7 @@ export async function gatewayMain(): Promise<void> {
   });
   Bun.serve({ hostname: "127.0.0.1", port: cfg.port, fetch: gw.hookApp, idleTimeout: 0 });
   await gw.start();
-  console.log(`slack-gateway: hooks on 127.0.0.1:${cfg.port}, squad at ${cfg.squadUrl}, ${Object.keys(cfg.channels).length} channel(s)`);
+  console.log(`slack-gateway: hooks on 127.0.0.1:${cfg.port}, squad at ${squadUrl}, ${Object.keys(cfg.channels).length} channel(s)`);
 }
 
 if (import.meta.main) await gatewayMain();
