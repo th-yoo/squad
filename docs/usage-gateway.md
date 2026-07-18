@@ -38,34 +38,43 @@ Tokens go in the environment, not this file — see **Run**.
   "hooks": {
     "SessionStart": [{ "hooks": [{ "type": "command", "command": "sh $SQUAD_REPO/hooks/gateway-post.sh" }] }],
     "Stop":         [{ "hooks": [{ "type": "command", "command": "sh $SQUAD_REPO/hooks/gateway-post.sh" }] }],
-    "Notification": [{ "hooks": [{ "type": "command", "command": "sh $SQUAD_REPO/hooks/gateway-post.sh" }] }]
+    "Notification": [{ "hooks": [{ "type": "command", "command": "sh $SQUAD_REPO/hooks/gateway-post.sh" }] }],
+    "PreToolUse":   [{ "matcher": "Bash|Edit|MultiEdit|Write|NotebookEdit",
+                       "hooks": [{ "type": "command", "command": "sh $SQUAD_REPO/hooks/gateway-approve.sh", "timeout": 310 }] }]
   }
 }
 ```
-The shim is a no-op when the gateway is down; only sessions whose cwd matches a mapped `workdir`
-are bridged — every other CC session is ignored.
+- `gateway-post.sh` (SessionStart/Stop/Notification) is fire-and-forget mirroring — a no-op when the
+  gateway is down; only sessions whose cwd matches a mapped `workdir` are bridged.
+- `gateway-approve.sh` (PreToolUse) relays tool-permission prompts to Slack for approval. It
+  **self-skips unless `SLACK_GATEWAY_SESSION` is set**, so it fires ONLY for gateway-spawned sessions —
+  your own interactive claude (adopted, or started by hand) keeps approving tools in its own pane. Its
+  `timeout` must exceed the gateway's approval timeout (240s); leave headroom (310s).
 
 ## Run
 
 ```bash
-SLACK_BOT_TOKEN=xoxb-… SLACK_APP_TOKEN=xapp-… squad gateway serve
+set -a; source ~/.squad/slack-gateway.env; set +a; squad gateway serve
 ```
-The squad bus auto-starts on first use as usual; the gateway is a separate process by design
-(restarting it never drops the bus). The bus address is auto-discovered (`~/.squad/server.port`);
-the config's `squadUrl` is only a fallback for when that discovery fails.
+The gateway is self-contained (no squad bus): it spawns/adopts tmux sessions, injects messages
+directly, and mirrors via the transcript.
 
 ## Use
 
-- Message a mapped channel → injected into that room's claude pane (spawned in tmux on demand:
-  session name = room, running in the mapped workdir). `tmux attach -t <room>` for shared typing.
-- Assistant prose is mirrored in full; tool calls appear as one updating `⚡` message per turn;
-  `🔔` + a pane snapshot means the session is waiting on you — reply in the channel (`1`, `y`, or text).
+- Message a mapped channel → injected directly into that room's claude pane (spawned in tmux on
+  demand: session = room name, in the mapped workdir). claude answers in plain text, mirrored to
+  Slack. `tmux attach -t <room>` to watch or take over.
+- Assistant prose is mirrored in full; tool calls appear as one updating `⚡` message per turn.
+- When claude wants to run a mutating tool, a `🔐` prompt appears — reply `y` to allow or `n` to deny
+  (auto-denies after 240s). Bare `y`/`n` in a channel with a pending approval answers it; anything
+  else is treated as a new prompt.
 
 ## Smoke checklist (manual)
 
 1. `squad gateway serve` → logs `hooks on 127.0.0.1:4321`.
 2. `curl -s localhost:4321/health` → `{"ok":true}`.
-3. Post "hello" in the mapped channel → tmux session appears (`tmux ls`), message lands in claude.
-4. Claude's reply text shows up in the channel; tool use shows as an updating ⚡ message.
-5. Trigger a permission prompt → 🔔 + snapshot arrives; reply `1` → session proceeds.
-6. Kill and restart the gateway mid-session → no replayed messages, mirroring resumes.
+3. Post "in one sentence, what is this repo?" → tmux session appears (`tmux ls`), claude answers in
+   plain text, mirrored back to the channel.
+4. Ask for something that runs a command → `🔐 claude wants to run Bash: …` arrives; reply `y` → it
+   runs and the result mirrors back.
+5. Kill and restart the gateway mid-session → no replayed messages, mirroring resumes.

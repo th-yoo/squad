@@ -21,7 +21,7 @@ test("spawnClaudeSession creates detached session in workdir and returns the pan
     "list-panes": { stdout: "%7\n", exitCode: 0 },
   });
   expect(spawnClaudeSession(run, "meta-harness", "/w", "claude")).toBe("%7");
-  expect(calls[0]).toEqual(["new-session", "-d", "-s", "meta-harness", "-c", "/w", "claude"]);
+  expect(calls[0]).toEqual(["new-session", "-d", "-s", "meta-harness", "-c", "/w", "-e", "SLACK_GATEWAY_SESSION=1", "claude"]);
   expect(calls[1]).toEqual(["list-panes", "-t", "=meta-harness", "-F", "#{pane_id}"]);
 });
 

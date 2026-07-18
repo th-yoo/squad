@@ -5,7 +5,7 @@ import type { Run } from "../pty.ts";
 import type { ChannelRoute, GatewayConfig } from "./types.ts";
 import { channelForCwd, parseGatewayConfig, routeForChannel } from "./config.ts";
 import { readNew } from "./tail.ts";
-import { renderLine } from "./render.ts";
+import { renderLine, summarizeToolUse } from "./render.ts";
 import { buildHookApp, type HookEvent } from "./hookServer.ts";
 import { capturePane, injectPrompt, sessionExists, spawnClaudeSession, tmuxRun, waitForPrompt } from "./spawn.ts";
 import { chunkText, makeBoltSlack, shouldBridge, type InboundMsg, type SlackPort } from "./slack.ts";
@@ -20,6 +20,7 @@ export interface GatewayDeps {
   sleep(ms: number): Promise<void>;
   pollMs: number;
   promptTimeoutMs: number;
+  approvalTimeoutMs: number; // how long a PreToolUse hook waits for a Slack y/n before defaulting to deny
 }
 
 export function createGateway(deps: GatewayDeps) {
@@ -27,6 +28,9 @@ export function createGateway(deps: GatewayDeps) {
   const state: GatewayState = parseState(deps.loadStateRaw());
   const save = () => deps.saveStateRaw(serializeState(state));
   let timer: ReturnType<typeof setInterval> | null = null;
+  // A gateway-spawned session's PreToolUse hook blocks here until the user answers y/n in that
+  // channel (or the timeout denies). One outstanding approval per channel.
+  const pendingApprovals = new Map<string, (d: "allow" | "deny") => void>();
 
   async function pumpOnce(sessionId: string): Promise<void> {
     const b = state.bindings[sessionId];
@@ -85,9 +89,32 @@ export function createGateway(deps: GatewayDeps) {
   }
 
   // Awaited by buildHookApp — deterministic ordering (a Stop's pump completes before the hook
-  // response); the hook shim's curl --max-time bounds real-session wait. Errors are best-effort.
-  async function onHook(e: HookEvent): Promise<void> {
+  // response); the hook shims' curl --max-time bounds real-session wait. Errors are best-effort.
+  // A PreToolUse call returns a JSON permission-decision string (sent back to Claude Code); every
+  // other event returns void (→ {ok:true}).
+  async function onHook(e: HookEvent): Promise<void | string> {
     try {
+      // PreToolUse: relay the tool request to Slack and BLOCK until the user answers (only fires for
+      // gateway-spawned sessions — the shim self-skips otherwise). Returns the permission decision.
+      if (e.hook_event_name === "PreToolUse") {
+        const b = state.bindings[e.session_id];
+        if (!b) return; // not a bridged session → {ok}, which CC ignores → its normal permission flow
+        const tool = e.tool_name ?? "a tool";
+        const detail = summarizeToolUse(tool, (e.tool_input ?? {}) as Record<string, unknown>);
+        await slack.post(b.channel, `🔐 claude wants to run *${tool}*${detail ? `: ${detail}` : ""}\nReply \`y\` to allow or \`n\` to deny.`);
+        const decision = await new Promise<"allow" | "deny">((resolve) => {
+          let timer: ReturnType<typeof setTimeout>;
+          const decide = (d: "allow" | "deny") => {
+            clearTimeout(timer);
+            if (pendingApprovals.get(b.channel) === decide) pendingApprovals.delete(b.channel);
+            resolve(d);
+          };
+          timer = setTimeout(() => decide("deny"), deps.approvalTimeoutMs);
+          pendingApprovals.get(b.channel)?.("deny"); // supersede any stale pending approval on this channel
+          pendingApprovals.set(b.channel, decide);
+        });
+        return JSON.stringify({ hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: decision } });
+      }
       if (e.hook_event_name === "SessionStart" && e.transcript_path && e.cwd) {
         const channel = channelForCwd(cfg, e.cwd);
         if (!channel) return;
@@ -148,6 +175,14 @@ export function createGateway(deps: GatewayDeps) {
     if (!shouldBridge(m, cfg.allowUsers)) return Promise.resolve(); // whole event — subtype/bot_id filtering is live here
     const route = routeForChannel(cfg, m.channelName);
     if (!route) return Promise.resolve();
+    // If a tool approval is pending on this channel, a bare y/n answers it (not a new prompt).
+    const pending = pendingApprovals.get(m.channelName);
+    if (pending) {
+      const t = m.text.trim().toLowerCase();
+      if (/^(y|yes|allow|approve|ok|1)$/.test(t)) { pending("allow"); return Promise.resolve(); }
+      if (/^(n|no|deny|reject|3)$/.test(t)) { pending("deny"); return Promise.resolve(); }
+      // anything else → fall through and treat it as a normal new prompt
+    }
     const prev = inbound.get(route.room) ?? Promise.resolve();
     const next = prev.catch(() => {}).then(() => deliverInbound(route, m));
     const settled = next.finally(() => { if (inbound.get(route.room) === settled) inbound.delete(route.room); });
@@ -194,6 +229,7 @@ export async function gatewayMain(): Promise<void> {
     sleep: (ms) => new Promise((r) => setTimeout(r, ms)),
     pollMs: 1000,
     promptTimeoutMs: 15_000,
+    approvalTimeoutMs: 240_000, // 4 min to answer a tool-approval in Slack before it auto-denies
   });
   Bun.serve({ hostname: "127.0.0.1", port: cfg.port, fetch: gw.hookApp, idleTimeout: 0 });
   await gw.start();

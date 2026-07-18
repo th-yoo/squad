@@ -18,9 +18,14 @@ export function resolvePane(run: Run, session: string): string {
   return pane;
 }
 
-/** Spawn `claude` detached in `workdir` as tmux session `session`; return its pane id. */
+/**
+ * Spawn `claude` detached in `workdir` as tmux session `session`; return its pane id.
+ * SLACK_GATEWAY_SESSION marks this as a gateway-spawned (headless) session so the PreToolUse approval
+ * shim relays tool prompts to Slack ONLY here — a user's own interactive claude (adopted, or started
+ * by hand in a mapped dir) lacks the marker and keeps approving tools in its own pane.
+ */
 export function spawnClaudeSession(run: Run, session: string, workdir: string, claudeBin = "claude"): string {
-  const r = run(["new-session", "-d", "-s", session, "-c", workdir, claudeBin]);
+  const r = run(["new-session", "-d", "-s", session, "-c", workdir, "-e", "SLACK_GATEWAY_SESSION=1", claudeBin]);
   if (r.exitCode !== 0) throw new Error(`tmux new-session failed for ${session}: ${r.stdout}`);
   return resolvePane(run, session);
 }

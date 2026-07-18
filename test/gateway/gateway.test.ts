@@ -22,7 +22,7 @@ function fakeSlack() {
   return { port, posts, updates };
 }
 
-function harness(opts: { tmuxHasSession?: boolean; promptAfterPolls?: number } = {}) {
+function harness(opts: { tmuxHasSession?: boolean; promptAfterPolls?: number; approvalTimeoutMs?: number } = {}) {
   const dir = mkdtempSync(join(tmpdir(), "gw-int-"));
   const transcript = join(dir, "t.jsonl");
   writeFileSync(transcript, "");
@@ -61,7 +61,7 @@ function harness(opts: { tmuxHasSession?: boolean; promptAfterPolls?: number } =
   const gw = createGateway({
     cfg, slack: slack.port, run,
     loadStateRaw: () => stateRaw, saveStateRaw: (r) => { stateRaw = r; },
-    sleep: async () => {}, pollMs: 1000, promptTimeoutMs: 1000,
+    sleep: async () => {}, pollMs: 1000, promptTimeoutMs: 1000, approvalTimeoutMs: opts.approvalTimeoutMs ?? 5000,
   });
   const hook = (body: unknown) => gw.hookApp(new Request("http://x/hook", { method: "POST", body: JSON.stringify(body) }));
   return { gw, hook, transcript, slack, tmuxCalls, submitted, getState: () => stateRaw };
@@ -75,7 +75,7 @@ test("inbound Slack message spawns tmux+claude and injects the text directly int
   await gw.handleInbound(inbound("run the tests"));
   // spawned detached in the mapped workdir
   expect(tmuxCalls[tmuxCalls.findIndex((c) => c[0] === "new-session")]!)
-    .toEqual(["new-session", "-d", "-s", "proj", "-c", "/w/proj", "claude"]);
+    .toEqual(["new-session", "-d", "-s", "proj", "-c", "/w/proj", "-e", "SLACK_GATEWAY_SESSION=1", "claude"]);
   // the message was typed + submitted into the pane (no squad framing)
   expect(submitted).toEqual(["run the tests"]);
 });
@@ -136,6 +136,38 @@ test("Notification posts 🔔 + pane snapshot", async () => {
   expect(slack.posts[0]!.text).toContain("❯");
 });
 
+test("PreToolUse relays a 🔐 approval to Slack; a 'y' reply returns permissionDecision allow", async () => {
+  const { gw, hook, transcript, slack } = harness();
+  await hook({ hook_event_name: "SessionStart", session_id: "s1", transcript_path: transcript, cwd: "/w/proj" });
+  const respP = hook({ hook_event_name: "PreToolUse", session_id: "s1", tool_name: "Bash", tool_input: { command: "bun test" } });
+  await new Promise((r) => setTimeout(r, 0)); // let the post + pending-registration run
+  expect(slack.posts.some((p) => p.text.startsWith("🔐") && p.text.includes("Bash") && p.text.includes("bun test"))).toBe(true);
+  await gw.handleInbound(inbound("y")); // approve from Slack
+  const decision = JSON.parse(await (await respP).text());
+  expect(decision.hookSpecificOutput).toEqual({ hookEventName: "PreToolUse", permissionDecision: "allow" });
+});
+
+test("PreToolUse 'n' reply denies; an unbound session gets {ok} (CC's normal flow)", async () => {
+  const { gw, hook, transcript, slack } = harness();
+  await hook({ hook_event_name: "SessionStart", session_id: "s1", transcript_path: transcript, cwd: "/w/proj" });
+  const respP = hook({ hook_event_name: "PreToolUse", session_id: "s1", tool_name: "Bash", tool_input: { command: "rm -rf x" } });
+  await new Promise((r) => setTimeout(r, 0));
+  await gw.handleInbound(inbound("n"));
+  expect(JSON.parse(await (await respP).text()).hookSpecificOutput.permissionDecision).toBe("deny");
+  // a PreToolUse for a session with no binding does not post and returns the {ok} body
+  const postsBefore = slack.posts.length;
+  const unbound = JSON.parse(await (await hook({ hook_event_name: "PreToolUse", session_id: "nope", tool_name: "Bash" })).text());
+  expect(unbound).toEqual({ ok: true });
+  expect(slack.posts.length).toBe(postsBefore);
+});
+
+test("PreToolUse auto-denies when no one answers before the timeout", async () => {
+  const { hook, transcript } = harness({ approvalTimeoutMs: 20 });
+  await hook({ hook_event_name: "SessionStart", session_id: "s1", transcript_path: transcript, cwd: "/w/proj" });
+  const decision = JSON.parse(await (await hook({ hook_event_name: "PreToolUse", session_id: "s1", tool_name: "Bash" })).text());
+  expect(decision.hookSpecificOutput.permissionDecision).toBe("deny"); // timed out
+});
+
 test("Slack failure does not advance the offset — the turn is retried on the next pump", async () => {
   const { gw, hook, transcript, slack } = harness();
   await hook({ hook_event_name: "SessionStart", session_id: "s1", transcript_path: transcript, cwd: "/w/proj" });
@@ -177,7 +209,7 @@ test("state survives restart: offset persists so nothing is replayed", async () 
     slack: slack2.port,
     run: () => ({ stdout: "", exitCode: 1 }),
     loadStateRaw: () => h.getState(), saveStateRaw: () => {},
-    sleep: async () => {}, pollMs: 1000, promptTimeoutMs: 1000,
+    sleep: async () => {}, pollMs: 1000, promptTimeoutMs: 1000, approvalTimeoutMs: 50,
   });
   await gw2.pumpAll();
   expect(slack2.posts).toEqual([]); // already-mirrored turn not repeated
