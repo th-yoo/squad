@@ -14,7 +14,7 @@
     "squad": "./cli/squad.ts"
   },
   "dependencies": {
-    "@slack/bolt": "^5.0.0",
+    "@slack/bolt": "^4",
     "zod": "^3.23.8"
   },
   "devDependencies": {
