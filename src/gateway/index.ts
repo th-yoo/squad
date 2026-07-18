@@ -17,8 +17,8 @@ const HELP_TEXT = [
   "`!help` — this list",
   "`!auto` — toggle tool auto-approve (on = run tools without asking; off = 🔐 approve each)",
   "`!history` — list recent prompts; `!history <n>` re-sends one",
-  "`!resume` — list past sessions; `!resume <n>` continues one",
-  "`!status` — post a snapshot of the current claude pane",
+  "`!resume` — list past sessions (🟢 marks the live one); `!resume <n>` continues one",
+  "`!status` — post the live session's id + label and a pane snapshot",
   "`!stop` (or `!esc`) — interrupt the current task (sends Esc)",
   "`!mode` — cycle permission mode (Shift+Tab), reports the new mode",
   "`!keys <k> …` — send raw keys, e.g. `!keys 1`, `!keys Down Down Enter`, `!keys C-c`",
@@ -302,13 +302,19 @@ export function createGateway(deps: GatewayDeps) {
       const sessions = deps.listSessions(route.workdir); // list
       if (!sessions.length) { await slack.post(channel, `no past sessions for \`${room}\``); return; }
       resumeLists.set(channel, sessions.map((s) => s.id));
-      await slack.post(channel, [`*recent \`${room}\` sessions* — reply \`!resume <n>\`:`, ...sessions.map((s, i) => `${i + 1}. ${s.label}`)].join("\n"));
+      const live = state.lastSession[room]; // the currently-tracked (live) session for this room
+      const rows = sessions.map((s, i) => `${i + 1}. ${s.id === live ? "🟢 " : ""}${s.label}${s.id === live ? "  ← current" : ""}`);
+      await slack.post(channel, [`*recent \`${room}\` sessions* — reply \`!resume <n>\` (🟢 = live):`, ...rows].join("\n"));
       return;
     }
     if (c === "status") {
       if (!sessionExists(run, room)) { await slack.post(channel, noSession); return; }
+      // Head the snapshot with which session is live — the room's tracked session id + its label.
+      const sid = state.lastSession[room];
+      const label = sid ? (deps.listSessions(route.workdir).find((s) => s.id === sid)?.label ?? "(label unavailable)") : null;
+      const header = sid ? `🖥 \`${room}\` · session \`${sid.slice(0, 8)}\` · ${label}` : `🖥 \`${room}\` · (no tracked session)`;
       const snap = capturePane(run, room).split("\n").slice(-30).join("\n").trim().slice(-3000);
-      await slack.post(channel, `🖥 \`${room}\` pane:\n\`\`\`\n${snap}\n\`\`\``);
+      await slack.post(channel, `${header}\n\`\`\`\n${snap}\n\`\`\``);
       return;
     }
     if (c === "mode") {

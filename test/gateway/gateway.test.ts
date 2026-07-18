@@ -229,9 +229,24 @@ test("control commands: !help lists, !stop/!mode/!keys send raw keys (no prompt 
   await gw.handleInbound(inbound("!keys Down Enter"));
   expect(tmuxCalls.some((c) => c[0] === "send-keys" && c.at(-2) === "Down" && c.at(-1) === "Enter")).toBe(true);
   await gw.handleInbound(inbound("!status"));
-  expect(slack.posts.at(-1)!.text).toContain("pane:");
+  expect(slack.posts.at(-1)!.text).toContain("🖥"); // pane snapshot header
   expect(slack.posts.at(-1)!.text).toContain("❯"); // the fake pane snapshot includes the prompt
   expect(submitted).toEqual([]); // control commands never inject a prompt
+});
+
+test("!status heads the snapshot with the live session's short id + label", async () => {
+  const sessions = [{ id: "abc12345-dead-beef", label: "07-19 09:10 · build the gateway" }];
+  const { gw, slack } = harness({ tmuxHasSession: true, lastSession: { proj: "abc12345-dead-beef" }, sessions });
+  await gw.handleInbound(inbound("!status"));
+  const text = slack.posts.at(-1)!.text;
+  expect(text).toContain("session `abc12345`"); // short id (first 8 chars)
+  expect(text).toContain("build the gateway"); // its first-prompt label
+});
+
+test("!status with no tracked session says so instead of a bogus id", async () => {
+  const { gw, slack } = harness({ tmuxHasSession: true }); // no lastSession
+  await gw.handleInbound(inbound("!status"));
+  expect(slack.posts.at(-1)!.text).toContain("no tracked session");
 });
 
 test("!history lists recent prompts, and !history <n> re-sends one into the pane", async () => {
@@ -254,10 +269,11 @@ test("!history with no session says so; !history <n> without a prior list explai
 
 test("!resume lists past sessions, and !resume <n> resumes that session id (kills any live pane first)", async () => {
   const sessions = [{ id: "aaa", label: "07-18 15:25 · what files" }, { id: "bbb", label: "07-18 15:12 · fix bug" }];
-  const { gw, tmuxCalls, slack } = harness({ tmuxHasSession: true, sessions });
+  const { gw, tmuxCalls, slack } = harness({ tmuxHasSession: true, sessions, lastSession: { proj: "aaa" } });
   await gw.handleInbound(inbound("!resume"));
-  expect(slack.posts.at(-1)!.text).toContain("1. 07-18 15:25 · what files");
-  expect(slack.posts.at(-1)!.text).toContain("2. 07-18 15:12 · fix bug");
+  expect(slack.posts.at(-1)!.text).toContain("1. 🟢 07-18 15:25 · what files"); // live session marked
+  expect(slack.posts.at(-1)!.text).toContain("← current");
+  expect(slack.posts.at(-1)!.text).toContain("2. 07-18 15:12 · fix bug"); // the other, unmarked
   await gw.handleInbound(inbound("!resume 2"));
   expect(tmuxCalls.some((c) => c[0] === "kill-session")).toBe(true); // no concurrent resume
   const spawn = tmuxCalls.find((c) => c[0] === "new-session")!;
