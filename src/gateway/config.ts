@@ -16,7 +16,8 @@ export function deriveRoute(workdir: string, home: string): { channel: string; r
   // strip trailing slash so the stored workdir matches CC's cwd exactly (channelForCwd is exact-match)
   const abs = expand(workdir, home).replace(/\/+$/, "");
   const base = abs.split("/").pop() ?? "";
-  const room = base.toLowerCase().replace(/[^a-z0-9_-]+/g, "-").replace(/^-+|-+$/g, "");
+  // cap so `cc-<room>` stays within Slack's 80-char channel-name limit
+  const room = base.toLowerCase().replace(/[^a-z0-9_-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 77);
   if (!room) return null;
   return { channel: `cc-${room}`, route: { room, workdir: abs } };
 }
@@ -46,7 +47,9 @@ export function parseGatewayConfig(raw: string | null, home: string): GatewayCon
   if (projects.success) {
     for (const workdir of projects.data) {
       const d = deriveRoute(workdir, home);
-      if (d && !channels[d.channel]) channels[d.channel] = d.route;
+      if (!d) continue;
+      if (channels[d.channel]) { console.error(`slack-gateway: ${workdir} derives #${d.channel}, already mapped — skipping`); continue; }
+      channels[d.channel] = d.route;
     }
   }
 

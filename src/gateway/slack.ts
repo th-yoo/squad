@@ -75,25 +75,36 @@ export function makeBoltSlack(botToken: string, appToken: string): SlackPort {
     // which requires the channels:join scope; without it we surface a clear, actionable error rather
     // than a later opaque "not a member" on the first post.
     async ensureChannel(name) {
-      let id = idByName.get(name);
-      if (!id) {
-        try {
-          const r = await app.client.conversations.create({ name });
-          id = r.channel?.id as string | undefined;
-        } catch (e: any) {
-          if (e?.data?.error !== "name_taken") throw e;
-          let cursor: string | undefined;
-          do {
-            const r = await app.client.conversations.list({ types: "public_channel,private_channel", limit: 200, cursor });
-            for (const c of r.channels ?? []) if (c.name === name) id = c.id;
-            cursor = id ? undefined : (r.response_metadata?.next_cursor || undefined);
-          } while (cursor);
-          if (id) { try { await app.client.conversations.join({ channel: id }); } catch { /* needs channels:join, or already a member */ } }
-        }
+      const known = idByName.get(name);
+      if (known) return known; // already resolved as a member at start()
+
+      // Create the channel — the bot is automatically a member of channels it creates.
+      try {
+        const id = (await app.client.conversations.create({ name })).channel?.id as string | undefined;
+        if (!id) throw new Error(`create #${name} returned no channel id`);
+        idByName.set(name, id); nameById.set(id, name);
+        return id;
+      } catch (e: any) {
+        if (e?.data?.error !== "name_taken") throw e;
       }
-      if (!id) throw new Error(`could not ensure #${name}: it exists but the bot is not a member — grant channels:join or invite the bot`);
-      idByName.set(name, id); nameById.set(id, name);
-      return id;
+
+      // Already exists: find it and confirm membership BEFORE reporting success — a channel we can
+      // see but aren't in must be joined, and a join failure (e.g. missing channels:join) is a real,
+      // surfaced error, never a silently-cached bogus mapping.
+      let found: { id: string; isMember: boolean } | undefined;
+      let cursor: string | undefined;
+      do {
+        const r = await app.client.conversations.list({ types: "public_channel,private_channel", limit: 200, cursor });
+        for (const c of r.channels ?? []) if (c.name === name) found = { id: c.id, isMember: !!c.is_member };
+        cursor = found ? undefined : (r.response_metadata?.next_cursor || undefined);
+      } while (cursor);
+      if (!found) throw new Error(`could not ensure #${name}: it exists but isn't visible to the bot (private channel? /invite the bot)`);
+      if (!found.isMember) {
+        try { await app.client.conversations.join({ channel: found.id }); }
+        catch (e: any) { throw new Error(`#${name} exists but the bot is not a member and could not join (${e?.data?.error ?? String(e)}) — grant channels:join or /invite the bot`); }
+      }
+      idByName.set(name, found.id); nameById.set(found.id, name);
+      return found.id;
     },
     async post(channelName, text) {
       const r = await app.client.chat.postMessage({ channel: idOf(channelName), text });

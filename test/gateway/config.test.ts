@@ -87,3 +87,17 @@ test("channelForCwd resolves a project-derived workdir back to its channel", () 
   const cfg = parseGatewayConfig(JSON.stringify({ projects: ["~/z2/squad"] }), HOME);
   expect(channelForCwd(cfg, "/Users/u/z2/squad")).toBe("cc-squad");
 });
+
+test("a malformed projects field degrades alone — port/channels unaffected", () => {
+  const raw = JSON.stringify({ projects: "not-an-array", channels: { good: { room: "ok", workdir: "/w" } } });
+  const cfg = parseGatewayConfig(raw, HOME);
+  expect(cfg.port).toBe(4321);
+  expect(Object.keys(cfg.channels)).toEqual(["good"]); // no crash, derived block just skipped
+});
+
+test("deriveRoute caps a very long basename so cc-<room> stays within Slack's 80-char limit", () => {
+  const long = "/p/" + "a".repeat(120);
+  const d = deriveRoute(long, HOME)!;
+  expect(d.channel.length).toBeLessThanOrEqual(80);
+  expect(d.channel.startsWith("cc-")).toBe(true);
+});
