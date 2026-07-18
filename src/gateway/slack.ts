@@ -2,6 +2,13 @@
  *  the message timestamp, used to react to it (acknowledgment). */
 export interface InboundMsg { channelName: string; user: string; text: string; ts?: string; subtype?: string; bot_id?: string; }
 
+/** A message the user sent in the bot's Assistant (Agents & AI Apps) DM thread. `imChannel` is the
+ *  DM channel id, `threadTs` the assistant thread. `contextChannelName` is the channel the user was
+ *  viewing when they used the assistant (Slack thread-context, resolved id→name), for hybrid routing. */
+export interface AssistantInbound { imChannel: string; threadTs: string; user: string; text: string; contextChannelName?: string; }
+/** Fired when the user opens a new assistant thread — the cue to offer per-project suggested prompts. */
+export interface AssistantThreadStarted { imChannel: string; threadTs: string; contextChannelName?: string; }
+
 export interface SlackPort {
   start(): Promise<void>;
   post(channelName: string, text: string): Promise<string>;
@@ -11,6 +18,14 @@ export interface SlackPort {
   unreact(channelName: string, ts: string, emoji: string): Promise<void>; // remove a reaction (for the ⏳→✅ swap)
   onMessage(cb: (m: InboundMsg) => void): void;
   ensureChannel(name: string): Promise<string>; // create-if-missing + self-join; returns channel id
+  // --- Assistant DM surface ---
+  postThread(imChannel: string, threadTs: string, text: string): Promise<string>; // reply in an assistant thread
+  updateThread(imChannel: string, ts: string, text: string): Promise<void>; // edit a thread reply (streaming tool msg)
+  setAssistantStatus(imChannel: string, threadTs: string, status: string): Promise<void>; // "" clears the indicator
+  setSuggestedPrompts(imChannel: string, threadTs: string, prompts: string[], title?: string): Promise<void>;
+  setAssistantTitle(imChannel: string, threadTs: string, title: string): Promise<void>;
+  onAssistantThreadStarted(cb: (m: AssistantThreadStarted) => void): void;
+  onAssistantMessage(cb: (m: AssistantInbound) => void): void;
 }
 
 /** Split for Slack's message limit, preferring the last newline within each window. */
@@ -52,6 +67,8 @@ export function makeBoltSlack(botToken: string, appToken: string): SlackPort {
   const idByName = new Map<string, string>();
   const nameById = new Map<string, string>();
   const cbs: Array<(m: InboundMsg) => void> = [];
+  const asstMsgCbs: Array<(m: AssistantInbound) => void> = [];
+  const asstStartCbs: Array<(m: AssistantThreadStarted) => void> = [];
   const idOf = (name: string): string => {
     const id = idByName.get(name);
     if (!id) throw new Error(`gateway not a member of #${name} (invite the bot and restart)`);
@@ -59,13 +76,38 @@ export function makeBoltSlack(botToken: string, appToken: string): SlackPort {
   };
   return {
     async start() {
-      const { App } = await import("@slack/bolt");
+      const { App, Assistant } = await import("@slack/bolt");
       app = new App({ token: botToken, appToken, socketMode: true });
       app.event("message", async ({ event }: { event: any }) => {
+        // Assistant-thread DMs also arrive as `message` (channel_type "im"); those are handled by the
+        // Assistant middleware below, so skip them here to avoid double-dispatch.
+        if (event.channel_type === "im") return;
         const name = nameById.get(event.channel);
         if (!name) return;
         for (const cb of cbs) cb({ channelName: name, user: event.user ?? "", text: event.text ?? "", ts: event.ts, subtype: event.subtype, bot_id: event.bot_id });
       });
+      // Agents & AI Apps: the DM assistant surface. Registering the handlers is harmless when the
+      // feature/scopes aren't enabled yet — the events simply never fire. Guard it so an incompatible
+      // bolt or a registration hiccup can never take down the (independent) channel surface.
+      try {
+        const assistant = new Assistant({
+          threadStarted: async ({ event, saveThreadContext }: any) => {
+            try { await saveThreadContext(); } catch { /* context store is best-effort */ }
+            const t = event?.assistant_thread ?? {};
+            for (const cb of asstStartCbs) cb({ imChannel: t.channel_id, threadTs: t.thread_ts, contextChannelName: nameById.get(t.context?.channel_id) });
+          },
+          threadContextChanged: async ({ saveThreadContext }: any) => { try { await saveThreadContext(); } catch { /* best-effort */ } },
+          userMessage: async ({ message, getThreadContext }: any) => {
+            let ctx: any = {};
+            try { ctx = (await getThreadContext()) ?? {}; } catch { /* no context */ }
+            for (const cb of asstMsgCbs) cb({
+              imChannel: message.channel, threadTs: message.thread_ts ?? message.ts,
+              user: message.user ?? "", text: message.text ?? "", contextChannelName: ctx.channel_id ? nameById.get(ctx.channel_id) : undefined,
+            });
+          },
+        });
+        app.assistant(assistant);
+      } catch (e) { console.error("slack-gateway: assistant surface not registered:", (e as Error)?.message); }
       await app.start();
       let cursor: string | undefined;
       do {
@@ -128,6 +170,27 @@ export function makeBoltSlack(botToken: string, appToken: string): SlackPort {
       try { await app.client.reactions.remove({ channel: idOf(channelName), timestamp: ts, name: emoji }); }
       catch (e: any) { if (e?.data?.error !== "no_reaction") throw e; } // idempotent — already gone is fine
     },
+    async postThread(imChannel, threadTs, text) {
+      const r = await app.client.chat.postMessage({ channel: imChannel, thread_ts: threadTs, text });
+      return r.ts as string;
+    },
+    async updateThread(imChannel, ts, text) {
+      await app.client.chat.update({ channel: imChannel, ts, text });
+    },
+    async setAssistantStatus(imChannel, threadTs, status) {
+      await app.client.assistant.threads.setStatus({ channel_id: imChannel, thread_ts: threadTs, status });
+    },
+    async setSuggestedPrompts(imChannel, threadTs, prompts, title) {
+      await app.client.assistant.threads.setSuggestedPrompts({
+        channel_id: imChannel, thread_ts: threadTs,
+        prompts: prompts.map((p) => ({ title: p, message: p })), ...(title ? { title } : {}),
+      });
+    },
+    async setAssistantTitle(imChannel, threadTs, title) {
+      await app.client.assistant.threads.setTitle({ channel_id: imChannel, thread_ts: threadTs, title });
+    },
+    onAssistantThreadStarted(cb) { asstStartCbs.push(cb); },
+    onAssistantMessage(cb) { asstMsgCbs.push(cb); },
     onMessage(cb) { cbs.push(cb); },
   };
 }

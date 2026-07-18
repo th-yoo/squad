@@ -14,6 +14,13 @@ function fakeSlack() {
   const deletes: string[] = [];
   const reactions: Array<{ ts: string; emoji: string }> = []; // add-log
   const unreactions: Array<{ ts: string; emoji: string }> = []; // remove-log
+  const threadPosts: Array<{ imChannel: string; threadTs: string; text: string }> = [];
+  const threadUpdates: Array<{ imChannel: string; ts: string; text: string }> = [];
+  const statuses: Array<{ imChannel: string; threadTs: string; status: string }> = [];
+  const suggested: Array<{ imChannel: string; threadTs: string; prompts: string[] }> = [];
+  const titles: Array<{ imChannel: string; threadTs: string; title: string }> = [];
+  let asstMsgCb: ((m: any) => void) | undefined;
+  let asstStartCb: ((m: any) => void) | undefined;
   let n = 0;
   const port: SlackPort = {
     async start() {},
@@ -22,10 +29,21 @@ function fakeSlack() {
     async deleteMessage(_channel, ts) { deletes.push(ts); },
     async react(_channel, ts, emoji) { reactions.push({ ts, emoji }); },
     async unreact(_channel, ts, emoji) { unreactions.push({ ts, emoji }); },
+    async postThread(imChannel, threadTs, text) { threadPosts.push({ imChannel, threadTs, text }); return String(++n); },
+    async updateThread(imChannel, ts, text) { threadUpdates.push({ imChannel, ts, text }); },
+    async setAssistantStatus(imChannel, threadTs, status) { statuses.push({ imChannel, threadTs, status }); },
+    async setSuggestedPrompts(imChannel, threadTs, prompts) { suggested.push({ imChannel, threadTs, prompts }); },
+    async setAssistantTitle(imChannel, threadTs, title) { titles.push({ imChannel, threadTs, title }); },
+    onAssistantThreadStarted(cb) { asstStartCb = cb; },
+    onAssistantMessage(cb) { asstMsgCb = cb; },
     onMessage() {},
     async ensureChannel(name) { return `C-${name}`; },
   };
-  return { port, posts, updates, deletes, reactions, unreactions };
+  return {
+    port, posts, updates, deletes, reactions, unreactions,
+    threadPosts, threadUpdates, statuses, suggested, titles,
+    emitAsstMessage: (m: any) => asstMsgCb?.(m), emitAsstStart: (m: any) => asstStartCb?.(m),
+  };
 }
 
 function harness(opts: { tmuxHasSession?: boolean; promptAfterPolls?: number; busyPolls?: number; approvalTimeoutMs?: number; sessions?: Array<{ id: string; label: string }>; lastSession?: Record<string, string>; prompts?: string[] } = {}) {
@@ -159,6 +177,95 @@ test("SessionStart with unmapped cwd is ignored", async () => {
   appendFileSync(transcript, `{"type":"assistant","message":{"content":[{"type":"text","text":"invisible"}]}}\n`);
   await gw.pumpAll();
   expect(slack.posts).toEqual([]);
+});
+
+// ---- Assistant DM surface ----
+
+const dm = (text: string, over: Partial<{ imChannel: string; threadTs: string; user: string; contextChannelName: string }> = {}) =>
+  ({ imChannel: over.imChannel ?? "D1", threadTs: over.threadTs ?? "T1", user: over.user ?? "U1", text, contextChannelName: over.contextChannelName });
+
+test("assistant DM: a message routes to the project (via context) and injects into its pane", async () => {
+  const { gw, tmuxCalls, submitted } = harness();
+  await gw.handleAssistantInbound(dm("run the tests", { contextChannelName: "cc-proj" }));
+  expect(tmuxCalls.some((c) => c[0] === "new-session" && c.includes("proj"))).toBe(true); // spawned the room
+  expect(submitted).toEqual(["run the tests"]); // injected, no squad framing
+});
+
+test("assistant DM: claude's replies mirror into the DM thread, not the channel", async () => {
+  const { gw, hook, transcript, slack } = harness({ tmuxHasSession: true });
+  await gw.handleAssistantInbound(dm("hi", { contextChannelName: "cc-proj" })); // claims proj's dest = this DM thread
+  await hook({ hook_event_name: "SessionStart", session_id: "s1", transcript_path: transcript, cwd: "/w/proj" });
+  appendFileSync(transcript, `{"type":"assistant","message":{"content":[{"type":"text","text":"All green."}]}}\n`);
+  await gw.pumpAll();
+  expect(slack.threadPosts.some((p) => p.imChannel === "D1" && p.threadTs === "T1" && p.text.includes("All green."))).toBe(true);
+  expect(slack.posts.some((p) => p.text.includes("All green."))).toBe(false); // NOT to the channel
+});
+
+test("assistant DM: the real setStatus indicator is set while busy and cleared when idle", async () => {
+  let busy = false;
+  const slack = fakeSlack();
+  const run: Run = (a) => {
+    if (a[0] === "has-session") return { stdout: "", exitCode: 0 };
+    if (a[0] === "list-panes") return { stdout: "%1\n", exitCode: 0 };
+    if (a[0] === "send-keys") return { stdout: "", exitCode: 0 };
+    if (a[0] === "capture-pane") return { stdout: busy ? "work\n❯ \n  esc to interrupt\n" : "welcome\n❯ \n", exitCode: 0 };
+    return { stdout: "", exitCode: 0 };
+  };
+  const cfg = parseGatewayConfig(JSON.stringify({ allowUsers: ["U1"], channels: { "cc-proj": { room: "proj", workdir: "/w/proj" } } }), "/Users/u");
+  const dir = mkdtempSync(join(tmpdir(), "gw-dm-"));
+  const transcript = join(dir, "t.jsonl"); writeFileSync(transcript, "");
+  let stateRaw: string | null = null;
+  const gw = createGateway({
+    cfg, slack: slack.port, run, loadStateRaw: () => stateRaw, saveStateRaw: (r) => { stateRaw = r; },
+    sleep: async () => {}, pollMs: 1000, promptTimeoutMs: 1000, approvalTimeoutMs: 5000, listSessions: () => [], listSessionPrompts: () => [],
+  });
+  const hook = (body: unknown) => gw.hookApp(new Request("http://x/hook", { method: "POST", body: JSON.stringify(body) }));
+  await gw.handleAssistantInbound({ imChannel: "D1", threadTs: "T1", user: "U1", text: "go", contextChannelName: "cc-proj" });
+  await hook({ hook_event_name: "SessionStart", session_id: "s1", transcript_path: transcript, cwd: "/w/proj" });
+  busy = true; await gw.pumpAll();
+  expect(slack.statuses.at(-1)).toEqual({ imChannel: "D1", threadTs: "T1", status: "claude is working…" });
+  busy = false; await gw.pumpAll();
+  expect(slack.statuses.at(-1)).toEqual({ imChannel: "D1", threadTs: "T1", status: "" }); // cleared
+});
+
+test("assistant DM: !use sets the thread's project and persists it", async () => {
+  const { gw, slack, getState } = harness();
+  await gw.handleAssistantInbound(dm("!use proj"));
+  expect(slack.threadPosts.at(-1)!.text).toContain("drives `proj`");
+  expect(JSON.parse(getState()!).dmThreads["D1:T1"].room).toBe("proj"); // persisted
+  // A later message with no context uses the selection.
+  await gw.handleAssistantInbound(dm("do it"));
+  expect(slack.titles.some((t) => t.title === "proj")).toBe(true);
+});
+
+test("assistant DM: !use with a bad/absent room lists the choices", async () => {
+  const { gw, slack } = harness();
+  await gw.handleAssistantInbound(dm("!use nope"));
+  expect(slack.threadPosts.at(-1)!.text).toContain("`proj`"); // the configured room is offered
+});
+
+test("assistant thread start offers one suggested prompt per project", async () => {
+  const { gw, slack } = harness();
+  await gw.handleAssistantStart({ imChannel: "D1", threadTs: "T1" });
+  expect(slack.suggested.at(-1)!.prompts).toEqual(["Work on proj"]);
+});
+
+test("assistant DM: a non-allowlisted user is ignored", async () => {
+  const { gw, submitted } = harness();
+  await gw.handleAssistantInbound(dm("run", { user: "U2", contextChannelName: "cc-proj" }));
+  expect(submitted).toEqual([]);
+});
+
+test("approvals are room-keyed: 🔐 posts to the active DM thread and a y from the DM allows it", async () => {
+  const { gw, hook, transcript, slack } = harness({ tmuxHasSession: true });
+  await gw.handleAssistantInbound(dm("edit the file", { contextChannelName: "cc-proj" })); // proj dest = DM
+  await hook({ hook_event_name: "SessionStart", session_id: "s1", transcript_path: transcript, cwd: "/w/proj" });
+  const decision = hook({ hook_event_name: "PreToolUse", session_id: "s1", tool_name: "Bash", tool_input: { command: "ls" } });
+  await new Promise((r) => setTimeout(r, 5));
+  expect(slack.threadPosts.some((p) => p.imChannel === "D1" && p.text.includes("🔐"))).toBe(true); // asked in the DM
+  await gw.handleAssistantInbound(dm("y")); // answer from the DM
+  const res = await (await decision).json() as any;
+  expect(res.hookSpecificOutput.permissionDecision).toBe("allow");
 });
 
 test("typing indicator: the receipt reaction swaps 👀 → ⏳ while busy → ✅ when idle", async () => {
@@ -303,6 +410,7 @@ test("!mode cycles and reports the resulting mode from the pane footer", async (
   const slackPort: SlackPort = {
     async start() {}, async post(c, t) { posts.push({ channel: c, text: t }); return "1"; },
     async update() {}, async deleteMessage() {}, async react() {}, async unreact() {}, onMessage() {}, async ensureChannel(n) { return `C-${n}`; },
+    async postThread() { return "1"; }, async updateThread() {}, async setAssistantStatus() {}, async setSuggestedPrompts() {}, async setAssistantTitle() {}, onAssistantThreadStarted() {}, onAssistantMessage() {},
   };
   const run: Run = (a) => {
     if (a[0] === "has-session") return { stdout: "", exitCode: sess ? 0 : 1 };

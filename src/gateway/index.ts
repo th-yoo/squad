@@ -8,9 +8,10 @@ import { readNew } from "./tail.ts";
 import { renderLine, summarizeToolUse } from "./render.ts";
 import { buildHookApp, type HookEvent } from "./hookServer.ts";
 import { capturePane, injectPrompt, isBusy, sessionExists, spawnClaudeSession, tmuxRun, waitForPrompt } from "./spawn.ts";
-import { chunkText, makeBoltSlack, shouldBridge, type InboundMsg, type SlackPort } from "./slack.ts";
+import { chunkText, makeBoltSlack, shouldBridge, type AssistantInbound, type AssistantThreadStarted, type InboundMsg, type SlackPort } from "./slack.ts";
 import { parseState, serializeState, type GatewayState } from "./state.ts";
 import { listSessionsFs, sessionPromptsFs } from "./sessions.ts";
+import { listRooms, resolveAssistantRoom, routeForRoom, type Dest } from "./routing.ts";
 
 const HELP_TEXT = [
   "*slack-gateway commands*",
@@ -22,6 +23,7 @@ const HELP_TEXT = [
   "`!stop` (or `!esc`) — interrupt the current task (sends Esc)",
   "`!mode` — cycle permission mode (Shift+Tab), reports the new mode",
   "`!keys <k> …` — send raw keys, e.g. `!keys 1`, `!keys Down Down Enter`, `!keys C-c`",
+  "`!use <room>` — (DM only) point this assistant thread at a project",
   "",
   "Any message without `!` goes to claude as a prompt — including `/slash` commands and skills.",
   "When a 🔐 tool approval is pending, a bare `y`/`n` answers it.",
@@ -46,17 +48,38 @@ export function createGateway(deps: GatewayDeps) {
   const state: GatewayState = parseState(deps.loadStateRaw());
   const save = () => deps.saveStateRaw(serializeState(state));
   let timer: ReturnType<typeof setInterval> | null = null;
-  // A gateway-spawned session's PreToolUse hook blocks here until the user answers y/n in that
-  // channel (or the timeout denies). One outstanding approval per channel.
+  // A gateway-spawned session's PreToolUse hook blocks here until the user answers y/n for that
+  // ROOM (or the timeout denies). Room-keyed so a y/n from either surface (channel or DM) answers it.
   const pendingApprovals = new Map<string, (d: "allow" | "deny") => void>();
-  // Last `!resume` listing per channel, so `!resume <n>` maps a number back to a session id.
+  // Last `!resume` / `!history` listing per ROOM, so `<n>` maps back to a session id / prompt
+  // regardless of which surface listed it.
   const resumeLists = new Map<string, string[]>();
-  // Last `!history` listing per channel, so `!history <n>` maps a number back to a prompt.
   const historyLists = new Map<string, string[]>();
+
+  // A room's current mirror destination: whichever surface last spoke to it. Absent ⇒ its channel
+  // (today's behavior — nothing changes for channel-only use). Set on every inbound; last-surface-wins
+  // so a room's turn output + indicator + 🔐 all land in one place (never a double-post). In-memory:
+  // re-derived on the next message after a restart.
+  const roomDest = new Map<string, Dest>();
+  const destForRoom = (room: string, fallbackChannel: string): Dest =>
+    roomDest.get(room) ?? { kind: "channel", channel: fallbackChannel };
+  const sinkPost = (d: Dest, text: string): Promise<string> =>
+    d.kind === "channel" ? slack.post(d.channel, text) : slack.postThread(d.imChannel, d.threadTs, text);
+  const sinkUpdate = (d: Dest, ts: string, text: string): Promise<void> =>
+    d.kind === "channel" ? slack.update(d.channel, ts, text) : slack.updateThread(d.imChannel, ts, text);
+  // Sink-signature per session, to reset the tool batch when a room's destination flips mid-stream
+  // (a channel ts can't be `update`d in a DM thread and vice-versa) — starts a fresh message there.
+  const lastSink = new Map<string, string>();
+  const sinkSig = (d: Dest): string => d.kind === "channel" ? `c:${d.channel}` : `d:${d.imChannel}:${d.threadTs}`;
 
   async function pumpOnce(sessionId: string): Promise<void> {
     const b = state.bindings[sessionId];
     if (!b) return;
+    const room = routeForChannel(cfg, b.channel)?.room;
+    const dest = room ? destForRoom(room, b.channel) : { kind: "channel" as const, channel: b.channel };
+    // If the room's destination flipped since the last pump (channel↔DM), the in-progress tool
+    // message lives in the other surface and can't be updated here — start a fresh one.
+    if (lastSink.get(sessionId) !== sinkSig(dest)) { b.toolLines = []; b.toolMsgTs = null; lastSink.set(sessionId, sinkSig(dest)); }
     let r;
     try { r = await readNew(b.transcriptPath, b.offset); } catch { return; } // transcript gone — keep binding, retry later
     if (r.offset === b.offset && r.lines.length === 0) return;
@@ -69,14 +92,14 @@ export function createGateway(deps: GatewayDeps) {
       for (const line of r.lines) {
         for (const a of renderLine(line)) {
           if (a.type === "text") {
-            for (const c of chunkText(a.text)) await slack.post(b.channel, c);
+            for (const c of chunkText(a.text)) await sinkPost(dest, c);
             b.toolLines = []; b.toolMsgTs = null; // prose ends the current tool batch
           } else {
             b.toolLines.push(a.line);
             let body = b.toolLines.join("\n");
             if (body.length > 3900) { b.toolLines = [a.line]; b.toolMsgTs = null; body = a.line; } // roll over at Slack's limit
-            if (b.toolMsgTs === null) b.toolMsgTs = await slack.post(b.channel, body);
-            else await slack.update(b.channel, b.toolMsgTs, body);
+            if (b.toolMsgTs === null) b.toolMsgTs = await sinkPost(dest, body);
+            else await sinkUpdate(dest, b.toolMsgTs, body);
           }
         }
       }
@@ -127,16 +150,28 @@ export function createGateway(deps: GatewayDeps) {
   // Poll-driven, mirroring the busy→idle edge: once busy is observed the reaction advances to ⏳,
   // and when the pane returns to idle it settles on ✅. A turn too fast to catch a busy poll simply
   // stays at 👀 (same limitation the old posted status had — it only appeared once busy was seen).
+  // DM surface: whether the real setStatus "thinking…" indicator is currently shown for a thread.
+  const dmStatusOn = new Set<string>(); // "imChannel:threadTs"
   async function updateWorking(sessionId: string): Promise<void> {
     const b = state.bindings[sessionId];
     if (!b) return;
-    const turn = turnReaction.get(b.channel);
-    if (!turn) return; // nothing to decorate (no Slack-originated message drives this turn)
     const room = routeForChannel(cfg, b.channel)?.room;
     if (!room) return;
+    const dest = destForRoom(room, b.channel);
+    if (dest.kind === "dm") {
+      // Real animated status: set while the pane is busy, cleared ("") when it goes idle.
+      const key = `${dest.imChannel}:${dest.threadTs}`;
+      const busy = isBusy(capturePane(run, room));
+      if (busy && !dmStatusOn.has(key)) { dmStatusOn.add(key); await slack.setAssistantStatus(dest.imChannel, dest.threadTs, "claude is working…"); }
+      else if (!busy && dmStatusOn.has(key)) { dmStatusOn.delete(key); await slack.setAssistantStatus(dest.imChannel, dest.threadTs, ""); }
+      return;
+    }
+    // Channel surface: the evolving reaction on the triggering message.
+    const turn = turnReaction.get(dest.channel);
+    if (!turn) return; // nothing to decorate (no Slack-originated message drives this turn)
     const busy = isBusy(capturePane(run, room));
-    if (busy && turn.emoji === "eyes") await swapReaction(b.channel, turn.ts, "hourglass_flowing_sand", false);
-    else if (!busy && turn.emoji === "hourglass_flowing_sand") await swapReaction(b.channel, turn.ts, "white_check_mark", true);
+    if (busy && turn.emoji === "eyes") await swapReaction(dest.channel, turn.ts, "hourglass_flowing_sand", false);
+    else if (!busy && turn.emoji === "hourglass_flowing_sand") await swapReaction(dest.channel, turn.ts, "white_check_mark", true);
   }
 
   // Awaited by buildHookApp — deterministic ordering (a Stop's pump completes before the hook
@@ -150,21 +185,23 @@ export function createGateway(deps: GatewayDeps) {
       if (e.hook_event_name === "PreToolUse") {
         const b = state.bindings[e.session_id];
         if (!b) return; // not a bridged session → {ok}, which CC ignores → its normal permission flow
-        if (state.autoApprove[b.channel]) // `!auto on` — run tools without asking
+        if (state.autoApprove[b.channel]) // `!auto on` — run tools without asking (per-project, channel-keyed)
           return JSON.stringify({ hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "allow" } });
+        const room = routeForChannel(cfg, b.channel)?.room ?? b.channel;
+        const dest = destForRoom(room, b.channel);
         const tool = e.tool_name ?? "a tool";
         const detail = summarizeToolUse(tool, (e.tool_input ?? {}) as Record<string, unknown>);
-        await slack.post(b.channel, `🔐 claude wants to run *${tool}*${detail ? `: ${detail}` : ""}\nReply \`y\` to allow or \`n\` to deny.`);
+        await sinkPost(dest, `🔐 claude wants to run *${tool}*${detail ? `: ${detail}` : ""}\nReply \`y\` to allow or \`n\` to deny.`);
         const decision = await new Promise<"allow" | "deny">((resolve) => {
           let timer: ReturnType<typeof setTimeout>;
           const decide = (d: "allow" | "deny") => {
             clearTimeout(timer);
-            if (pendingApprovals.get(b.channel) === decide) pendingApprovals.delete(b.channel);
+            if (pendingApprovals.get(room) === decide) pendingApprovals.delete(room);
             resolve(d);
           };
           timer = setTimeout(() => decide("deny"), deps.approvalTimeoutMs);
-          pendingApprovals.get(b.channel)?.("deny"); // supersede any stale pending approval on this channel
-          pendingApprovals.set(b.channel, decide);
+          pendingApprovals.get(room)?.("deny"); // supersede any stale pending approval on this room
+          pendingApprovals.set(room, decide);
         });
         return JSON.stringify({ hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: decision } });
       }
@@ -191,13 +228,15 @@ export function createGateway(deps: GatewayDeps) {
         const b = state.bindings[e.session_id];
         if (!b) return;
         const room = routeForChannel(cfg, b.channel)?.room ?? "";
+        const dest = destForRoom(room, b.channel);
         const snap = capturePane(run, room).split("\n").slice(-30).join("\n").trim().slice(-3000); // stay under Slack's limit
-        await slack.post(b.channel, `🔔 ${e.message ?? "session needs attention"}\n\`\`\`\n${snap}\n\`\`\``);
+        await sinkPost(dest, `🔔 ${e.message ?? "session needs attention"}\n\`\`\`\n${snap}\n\`\`\``);
       }
     } catch { /* mirroring is best-effort */ }
   }
 
   async function deliverInbound(route: ChannelRoute, m: InboundMsg): Promise<void> {
+    const dest = destForRoom(route.room, m.channelName); // where notices for THIS turn go (channel or DM)
     try {
       // Spawn if the session is gone; otherwise adopt whatever is there (a session the user started,
       // or a daemon-restart remnant) — never kill it. Injection targets the pane by session name.
@@ -211,7 +250,7 @@ export function createGateway(deps: GatewayDeps) {
       // If claude is mid-task, the message isn't entered yet — it waits for the turn to finish. Tell
       // the user so it doesn't look lost (once; the mirrored output shows when it actually runs).
       if (isBusy(capturePane(run, route.room)))
-        await slack.post(m.channelName, "⏳ claude is working — your message is queued and will run when the current task finishes");
+        await sinkPost(dest, "⏳ claude is working — your message is queued and will run when the current task finishes");
       // Wait for claude to be idle at its input box before injecting: for a fresh spawn this rides out
       // startup (incl. MCP-server loading) and any trust dialog; for an adopted session it avoids
       // typing into a mid-generation turn.
@@ -222,9 +261,12 @@ export function createGateway(deps: GatewayDeps) {
       if (!(await injectPrompt(run, route.room, m.text, deps.sleep)))
         throw new Error(`could not submit message to ${route.room}`);
     } catch (err) {
-      if (m.ts) void swapReaction(m.channelName, m.ts, "x", true).catch(() => {}); // 👀/⏳ → ❌ on the failed message
+      // Channel surface marks the failed message ❌; DM surface has no message ts, so the ⚠️ text +
+      // cleared status carry it. Clear any DM "thinking…" that was set for this room.
+      if (dest.kind === "channel") { if (m.ts) void swapReaction(m.channelName, m.ts, "x", true).catch(() => {}); }
+      else { dmStatusOn.delete(`${dest.imChannel}:${dest.threadTs}`); void slack.setAssistantStatus(dest.imChannel, dest.threadTs, "").catch(() => {}); }
       // the fallback post can itself fail (bot not in channel, Slack outage) — nothing left to tell
-      try { await slack.post(m.channelName, `⚠️ delivery failed: ${String((err as Error).message)}`); } catch { /* swallowed */ }
+      try { await sinkPost(dest, `⚠️ delivery failed: ${String((err as Error).message)}`); } catch { /* swallowed */ }
     }
   }
 
@@ -253,77 +295,78 @@ export function createGateway(deps: GatewayDeps) {
   // `!`-prefixed control commands map to raw keystrokes, sent immediately (bypassing the idle-gate
   // and the inbound serialization chain) so they can interrupt or drive a busy TUI. Everything else
   // is a normal prompt. tmux key NAMES here (Escape/BTab/…), not `-l` literal text.
-  async function handleControl(route: ChannelRoute, channel: string, text: string): Promise<void> {
+  async function handleControl(route: ChannelRoute, channel: string, dest: Dest, text: string): Promise<void> {
     const room = route.room;
+    const reply = (t: string) => sinkPost(dest, t); // acks go to the surface the command came from
     const [cmd, ...args] = text.slice(1).trim().split(/\s+/);
     const c = (cmd ?? "").toLowerCase();
     const noSession = `⚠️ no live \`${room}\` session yet — send a message to start one`;
-    if (c === "help" || c === "") { await slack.post(channel, HELP_TEXT); return; }
+    if (c === "help" || c === "") { await reply(HELP_TEXT); return; }
     if (c === "auto") {
       const on = args[0] ? /^(on|yes|1|true)$/i.test(args[0]) : !state.autoApprove[channel]; // toggle if no arg
-      state.autoApprove[channel] = on; save();
-      if (on) pendingApprovals.get(channel)?.("allow"); // unblock a currently-waiting 🔐, if any
-      await slack.post(channel, on
+      state.autoApprove[channel] = on; save(); // per-project toggle, keyed by the config channel (shared across surfaces)
+      if (on) pendingApprovals.get(room)?.("allow"); // unblock a currently-waiting 🔐, if any
+      await reply(on
         ? "✅ auto-approve ON — tools run without asking (`!auto off` to require approval)"
         : "🔐 auto-approve OFF — I'll ask before each tool");
       return;
     }
     if (c === "history") {
       const sid = state.lastSession[room];
-      if (!sid) { await slack.post(channel, `no history yet for \`${room}\` — send a message first`); return; }
+      if (!sid) { await reply(`no history yet for \`${room}\` — send a message first`); return; }
       if (args[0] && /^\d+$/.test(args[0])) { // re-send prompt n
-        const list = historyLists.get(channel);
+        const list = historyLists.get(room);
         const n = parseInt(args[0], 10);
-        if (!list || n < 1 || n > list.length) { await slack.post(channel, "run `!history` first to list, then `!history <n>`"); return; }
+        if (!list || n < 1 || n > list.length) { await reply("run `!history` first to list, then `!history <n>`"); return; }
         const text = list[n - 1]!;
-        await slack.post(channel, `↩️ re-sending: ${text.slice(0, 80)}`);
+        await reply(`↩️ re-sending: ${text.slice(0, 80)}`);
         await enqueueDelivery(route, { channelName: channel, user: "", text }); // serialized like a normal message
         return;
       }
       const prompts = deps.listSessionPrompts(route.workdir, sid).slice(-10); // last 10
-      if (!prompts.length) { await slack.post(channel, "no prompts in this session yet"); return; }
-      historyLists.set(channel, prompts);
-      await slack.post(channel, [`*recent prompts in \`${room}\`* — \`!history <n>\` to re-send:`, ...prompts.map((p, i) => `${i + 1}. ${p.slice(0, 70)}`)].join("\n"));
+      if (!prompts.length) { await reply("no prompts in this session yet"); return; }
+      historyLists.set(room, prompts);
+      await reply([`*recent prompts in \`${room}\`* — \`!history <n>\` to re-send:`, ...prompts.map((p, i) => `${i + 1}. ${p.slice(0, 70)}`)].join("\n"));
       return;
     }
     if (c === "resume") {
       if (args[0] && /^\d+$/.test(args[0])) { // pick one from the last listing
-        const ids = resumeLists.get(channel);
+        const ids = resumeLists.get(room);
         const n = parseInt(args[0], 10);
-        if (!ids || n < 1 || n > ids.length) { await slack.post(channel, "run `!resume` first to list, then `!resume <n>`"); return; }
+        if (!ids || n < 1 || n > ids.length) { await reply("run `!resume` first to list, then `!resume <n>`"); return; }
         const id = ids[n - 1]!;
         if (sessionExists(run, room)) run(["kill-session", "-t", `=${room}`]); // no concurrent resume → corruption
         spawnClaudeSession(run, room, route.workdir, ["--resume", id]);
-        if (!(await waitForPrompt(run, room, deps.promptTimeoutMs, deps.sleep))) { await slack.post(channel, "⚠️ resumed session didn't reach the prompt"); return; }
+        if (!(await waitForPrompt(run, room, deps.promptTimeoutMs, deps.sleep))) { await reply("⚠️ resumed session didn't reach the prompt"); return; }
         state.lastSession[room] = id; save();
-        await slack.post(channel, `▶️ resumed session ${n} — send a message to continue it`);
+        await reply(`▶️ resumed session ${n} — send a message to continue it`);
         return;
       }
       const sessions = deps.listSessions(route.workdir); // list
-      if (!sessions.length) { await slack.post(channel, `no past sessions for \`${room}\``); return; }
-      resumeLists.set(channel, sessions.map((s) => s.id));
+      if (!sessions.length) { await reply(`no past sessions for \`${room}\``); return; }
+      resumeLists.set(room, sessions.map((s) => s.id));
       const live = state.lastSession[room]; // the currently-tracked (live) session for this room
       const rows = sessions.map((s, i) => `${i + 1}. ${s.id === live ? "🟢 " : ""}${s.label}${s.id === live ? "  ← current" : ""}`);
-      await slack.post(channel, [`*recent \`${room}\` sessions* — reply \`!resume <n>\` (🟢 = live):`, ...rows].join("\n"));
+      await reply([`*recent \`${room}\` sessions* — reply \`!resume <n>\` (🟢 = live):`, ...rows].join("\n"));
       return;
     }
     if (c === "status") {
-      if (!sessionExists(run, room)) { await slack.post(channel, noSession); return; }
+      if (!sessionExists(run, room)) { await reply(noSession); return; }
       // Head the snapshot with which session is live — the room's tracked session id + its label.
       const sid = state.lastSession[room];
       const label = sid ? (deps.listSessions(route.workdir).find((s) => s.id === sid)?.label ?? "(label unavailable)") : null;
       const header = sid ? `🖥 \`${room}\` · session \`${sid.slice(0, 8)}\` · ${label}` : `🖥 \`${room}\` · (no tracked session)`;
       const snap = capturePane(run, room).split("\n").slice(-30).join("\n").trim().slice(-3000);
-      await slack.post(channel, `${header}\n\`\`\`\n${snap}\n\`\`\``);
+      await reply(`${header}\n\`\`\`\n${snap}\n\`\`\``);
       return;
     }
     if (c === "mode") {
-      if (!sessionExists(run, room)) { await slack.post(channel, noSession); return; }
+      if (!sessionExists(run, room)) { await reply(noSession); return; }
       run(["send-keys", "-t", room, "BTab"]);
       await deps.sleep(250); // let the footer repaint
       const line = capturePane(run, room).split("\n").map((l) => l.trim()).reverse()
         .find((l) => /mode on|accept edits|bypass/i.test(l)) ?? "mode changed";
-      await slack.post(channel, `🔀 ${line.split("·")[0]!.trim()}`);
+      await reply(`🔀 ${line.split("·")[0]!.trim()}`);
       return;
     }
     // key commands (usage/unknown errors need no live session)
@@ -331,22 +374,25 @@ export function createGateway(deps: GatewayDeps) {
     let confirm = "";
     if (c === "stop" || c === "esc") { keys = ["Escape"]; confirm = "⏹ sent Esc — interrupting the current task"; }
     else if (c === "keys") {
-      if (!args.length) { await slack.post(channel, "usage: `!keys <key> [key …]` — e.g. `!keys 1` or `!keys Down Enter`"); return; }
+      if (!args.length) { await reply("usage: `!keys <key> [key …]` — e.g. `!keys 1` or `!keys Down Enter`"); return; }
       keys = args; confirm = `⌨️ sent: ${args.join(" ")}`;
-    } else { await slack.post(channel, `⚠️ unknown command \`!${cmd}\` — try \`!help\``); return; }
-    if (!sessionExists(run, room)) { await slack.post(channel, noSession); return; }
+    } else { await reply(`⚠️ unknown command \`!${cmd}\` — try \`!help\``); return; }
+    if (!sessionExists(run, room)) { await reply(noSession); return; }
     run(["send-keys", "-t", room, ...keys]);
-    await slack.post(channel, confirm);
+    await reply(confirm);
   }
 
   function handleInbound(m: InboundMsg): Promise<void> {
     if (!shouldBridge(m, cfg.allowUsers)) return Promise.resolve(); // whole event — subtype/bot_id filtering is live here
     const route = routeForChannel(cfg, m.channelName);
     if (!route) return Promise.resolve();
+    // A channel message claims this room's mirror destination — replies + indicator go here.
+    const dest: Dest = { kind: "channel", channel: m.channelName };
+    roomDest.set(route.room, dest);
     // Control commands (!help/!auto/!history/!resume/!status/!mode/!stop/!keys) — no prompt injection.
-    if (m.text.trim().startsWith("!")) return handleControl(route, m.channelName, m.text.trim());
-    // If a tool approval is pending on this channel, a bare y/n answers it (not a new prompt).
-    const pending = pendingApprovals.get(m.channelName);
+    if (m.text.trim().startsWith("!")) return handleControl(route, m.channelName, dest, m.text.trim());
+    // If a tool approval is pending on this room, a bare y/n answers it (not a new prompt).
+    const pending = pendingApprovals.get(route.room);
     if (pending) {
       const t = m.text.trim().toLowerCase();
       if (/^(y|yes|allow|approve|ok|1)$/.test(t)) { pending("allow"); return Promise.resolve(); }
@@ -357,12 +403,65 @@ export function createGateway(deps: GatewayDeps) {
     return enqueueDelivery(route, m);
   }
 
+  // Assistant DM surface: a message in the bot's DM thread. Resolves to a project (hybrid routing),
+  // claims that room's destination for the thread, and reuses the same delivery + mirroring path — so
+  // replies stream back into the thread with the real setStatus "thinking…" indicator.
+  function handleAssistantInbound(m: AssistantInbound): Promise<void> {
+    if (!(cfg.allowUsers.includes("*") || cfg.allowUsers.includes(m.user))) return Promise.resolve();
+    const dest: Dest = { kind: "dm", imChannel: m.imChannel, threadTs: m.threadTs };
+    const reply = (t: string) => sinkPost(dest, t);
+    const threadKey = `${m.imChannel}:${m.threadTs}`;
+    const text = m.text.trim();
+    // `!use <room>` sets this thread's current project (the hybrid-routing fallback). DM-only.
+    if (/^!use\b/i.test(text)) {
+      const want = text.slice(1).trim().split(/\s+/)[1]?.toLowerCase();
+      const rr = want ? routeForRoom(cfg, want) : null;
+      if (!rr) { void reply(`usage: \`!use <room>\` — one of: ${listRooms(cfg).map((r) => `\`${r.route.room}\``).join(", ") || "(none configured)"}`); return Promise.resolve(); }
+      state.dmThreads[threadKey] = { imChannel: m.imChannel, threadTs: m.threadTs, room: rr.route.room }; save();
+      void slack.setAssistantTitle(m.imChannel, m.threadTs, rr.route.room).catch(() => {});
+      void reply(`📌 this thread now drives \`${rr.route.room}\``);
+      return Promise.resolve();
+    }
+    // Resolve target room: viewed channel (context) → this thread's `!use` selection → default.
+    const selectedRoom = state.dmThreads[threadKey]?.room;
+    const rr = resolveAssistantRoom(cfg, { contextChannelName: m.contextChannelName, selectedRoom });
+    if (!rr) { void reply("no projects are configured for this gateway"); return Promise.resolve(); }
+    // Remember the resolution + claim the room's destination for this thread.
+    state.dmThreads[threadKey] = { imChannel: m.imChannel, threadTs: m.threadTs, room: rr.route.room }; save();
+    roomDest.set(rr.route.room, dest);
+    void slack.setAssistantTitle(m.imChannel, m.threadTs, rr.route.room).catch(() => {});
+    // Other `!`-commands run against the resolved room, replying into this thread.
+    if (text.startsWith("!")) return handleControl(rr.route, rr.channel, dest, text);
+    // Pending 🔐 for this room? a bare y/n from the DM answers it.
+    const pending = pendingApprovals.get(rr.route.room);
+    if (pending) {
+      const t = text.toLowerCase();
+      if (/^(y|yes|allow|approve|ok|1)$/.test(t)) { pending("allow"); return Promise.resolve(); }
+      if (/^(n|no|deny|reject|3)$/.test(t)) { pending("deny"); return Promise.resolve(); }
+    }
+    return enqueueDelivery(rr.route, { channelName: rr.channel, user: m.user, text });
+  }
+
+  // Assistant thread opened: offer one suggested prompt per configured project + a `!use` hint.
+  async function handleAssistantStart(m: AssistantThreadStarted): Promise<void> {
+    const rooms = listRooms(cfg);
+    if (!rooms.length) return;
+    const prompts = rooms.map((r) => `Work on ${r.route.room}`);
+    try {
+      await slack.setSuggestedPrompts(m.imChannel, m.threadTs, prompts, "Pick a project (or `!use <room>`):");
+    } catch { /* suggested prompts are best-effort */ }
+  }
+
   return {
     hookApp: buildHookApp(onHook),
     handleInbound,
+    handleAssistantInbound,
+    handleAssistantStart,
     pumpAll,
     async start() {
       slack.onMessage((m) => { void handleInbound(m); });
+      slack.onAssistantMessage((m) => { void handleAssistantInbound(m); });
+      slack.onAssistantThreadStarted((m) => { void handleAssistantStart(m); });
       await slack.start();
       timer = setInterval(() => { void pumpAll(); }, deps.pollMs);
       timer.unref?.();
