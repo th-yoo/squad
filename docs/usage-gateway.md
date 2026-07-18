@@ -1,4 +1,3 @@
-<!-- docs/usage-gateway.md -->
 # slack-gateway — usage
 
 Full-duplex Slack ↔ Claude Code bridge. Design: `docs/superpowers/specs/2026-07-18-slack-gateway-design.md`.

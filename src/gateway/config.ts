@@ -3,13 +3,6 @@ import type { ChannelRoute, GatewayConfig } from "./types.ts";
 
 // room feeds squad's normalizeId/group name — enforce its pattern at config load, not at RPC time.
 const Route = z.object({ room: z.string().regex(/^[a-z0-9_-]+$/), workdir: z.string().min(1) });
-const Cfg = z.object({
-  port: z.number().int().optional(),
-  squadUrl: z.string().optional(),
-  member: z.string().optional(),
-  allowUsers: z.array(z.string()).optional(),
-  channels: z.record(z.unknown()).optional(),
-});
 
 const expand = (p: string, home: string) => (p === "~" || p.startsWith("~/")) ? home + p.slice(1) : p;
 

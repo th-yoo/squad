@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "no
 import { homedir } from "node:os";
 import { ensureServer, homeFrom } from "../serverLifecycle.ts";
 import type { Run } from "../pty.ts";
-import type { GatewayConfig } from "./types.ts";
+import type { ChannelRoute, GatewayConfig } from "./types.ts";
 import { channelForCwd, parseGatewayConfig, routeForChannel } from "./config.ts";
 import { readNew } from "./tail.ts";
 import { renderLine } from "./render.ts";
@@ -118,10 +118,7 @@ export function createGateway(deps: GatewayDeps) {
     } catch { /* mirroring is best-effort */ }
   }
 
-  async function handleInbound(m: InboundMsg): Promise<void> {
-    if (!shouldBridge(m, cfg.allowUsers)) return; // whole event — subtype/bot_id filtering is live here
-    const route = routeForChannel(cfg, m.channelName);
-    if (!route) return;
+  async function deliverInbound(route: ChannelRoute, m: InboundMsg): Promise<void> {
     try {
       const tmuxUp = sessionExists(run, route.room);
       const seated = tmuxUp && (await squad.hasPaneMember(route.room));
@@ -140,6 +137,28 @@ export function createGateway(deps: GatewayDeps) {
       // the fallback post can itself fail (bot not in channel, Slack outage) — nothing left to tell
       try { await slack.post(m.channelName, `⚠️ delivery failed: ${String((err as Error).message)}`); } catch { /* swallowed */ }
     }
+  }
+
+  // One in-flight handleInbound body per ROOM, chained rather than run concurrently (same
+  // promise-chain-per-key pattern as `pumping` above): a second message arriving during the
+  // first's spawn + waitForPrompt window (up to promptTimeoutMs, 15s in prod) would otherwise see
+  // sessionExists() === true and take the adopt path, sending immediately into a not-yet-ready
+  // claude TUI (keystroke loss) — and two simultaneous first messages would double-spawn. Route
+  // resolution (shouldBridge/routeForChannel drops) needs no serialization, so it runs before the
+  // chain and returns early. Self-cleans the map entry via `settled` once the chain drains, and
+  // pins a no-op `.catch` on `settled` so the cleanup promise itself never surfaces as an
+  // unhandled rejection (mirrors `pumping`'s handling exactly).
+  const inbound = new Map<string, Promise<void>>();
+  function handleInbound(m: InboundMsg): Promise<void> {
+    if (!shouldBridge(m, cfg.allowUsers)) return Promise.resolve(); // whole event — subtype/bot_id filtering is live here
+    const route = routeForChannel(cfg, m.channelName);
+    if (!route) return Promise.resolve();
+    const prev = inbound.get(route.room) ?? Promise.resolve();
+    const next = prev.catch(() => {}).then(() => deliverInbound(route, m));
+    const settled = next.finally(() => { if (inbound.get(route.room) === settled) inbound.delete(route.room); });
+    inbound.set(route.room, settled);
+    settled.catch(() => {}); // next's rejection is delivered to callers via the returned promise; settled must not surface as unhandled
+    return next;
   }
 
   return {

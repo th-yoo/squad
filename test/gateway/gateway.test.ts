@@ -24,7 +24,7 @@ function fakeSlack() {
   return { port, posts, updates };
 }
 
-function harness(opts: { tmuxHasSession?: boolean } = {}) {
+function harness(opts: { tmuxHasSession?: boolean; promptAfterPolls?: number } = {}) {
   const dir = mkdtempSync(join(tmpdir(), "gw-int-"));
   const transcript = join(dir, "t.jsonl");
   writeFileSync(transcript, "");
@@ -33,14 +33,22 @@ function harness(opts: { tmuxHasSession?: boolean } = {}) {
   const squad = makeSquadClient("http://x", "yoo", (req) => app(req));
   const slack = fakeSlack();
   const tmuxCalls: string[][] = [];
+  let sessionUp = opts.tmuxHasSession ?? false;
+  let capturePaneCalls = 0;
   const run: Run = (args) => {
     tmuxCalls.push(args);
-    if (args[0] === "has-session") return { stdout: "", exitCode: opts.tmuxHasSession ? 0 : 1 };
-    if (args[0] === "new-session") return { stdout: "", exitCode: 0 };
+    if (args[0] === "has-session") return { stdout: "", exitCode: sessionUp ? 0 : 1 };
+    if (args[0] === "new-session") { sessionUp = true; return { stdout: "", exitCode: 0 }; }
     // improbable pane id: squad's deliverRoom (inside buildApp msg.send) runs a REAL tmux
     // liveness probe against it — a low id like %9 could hit a genuine pane on a dev machine.
     if (args[0] === "list-panes") return { stdout: "%99999\n", exitCode: 0 };
-    if (args[0] === "capture-pane") return { stdout: "welcome\n❯ \n", exitCode: 0 };
+    if (args[0] === "capture-pane") {
+      capturePaneCalls++;
+      // promptAfterPolls simulates a claude TUI that takes a few polls to reach its ❯ prompt —
+      // gives concurrency tests a deterministic warm-up window (default 0 = current behavior).
+      if (capturePaneCalls <= (opts.promptAfterPolls ?? 0)) return { stdout: "starting…\n", exitCode: 0 };
+      return { stdout: "welcome\n❯ \n", exitCode: 0 };
+    }
     return { stdout: "", exitCode: 1 };
   };
   const cfg = parseGatewayConfig(JSON.stringify({
@@ -179,6 +187,16 @@ test("state survives restart: offset persists so nothing is replayed", async () 
   });
   await gw2.pumpAll();
   expect(slack2.posts).toEqual([]); // already-mirrored turn not repeated
+});
+
+test("concurrent inbound messages serialize per room — one spawn, ordered delivery", async () => {
+  const { gw, app, tmuxCalls } = harness({ promptAfterPolls: 3 });
+  const p1 = gw.handleInbound(inbound("first"));
+  const p2 = gw.handleInbound(inbound("second")); // arrives mid-warm-up
+  await Promise.all([p1, p2]);
+  expect(tmuxCalls.filter((c) => c[0] === "new-session").length).toBe(1);
+  const msgs = (await (await app(new Request("http://x/groups/proj/messages?since=0"))).json()) as any[];
+  expect(msgs.map((m: any) => m.content.text)).toEqual(["first", "second"]);
 });
 
 test("concurrent pumps on one session serialize — no duplicate posts", async () => {
