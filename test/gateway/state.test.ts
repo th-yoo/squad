@@ -15,3 +15,13 @@ test("missing or corrupt raw → fresh empty state", () => {
 test("bindings with missing fields are dropped rather than half-loaded", () => {
   expect(parseState('{"bindings":{"s1":{"channel":"c"}}}')).toEqual({ bindings: {} });
 });
+
+test("mixed salvage: valid binding survives, invalid sibling is dropped", () => {
+  const good = { channel: "cc-x", transcriptPath: "/t.jsonl", offset: 7, toolLines: [], toolMsgTs: null };
+  const raw = JSON.stringify({ bindings: { ok: good, broken: { channel: "c" } } });
+  expect(parseState(raw)).toEqual({ bindings: { ok: good } });
+});
+
+test("array-shaped bindings container → fresh empty state", () => {
+  expect(parseState('{"bindings":[1,2]}')).toEqual({ bindings: {} });
+});
