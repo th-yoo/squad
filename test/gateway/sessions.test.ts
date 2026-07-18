@@ -2,7 +2,7 @@ import { test, expect } from "bun:test";
 import { mkdtempSync, mkdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { encodeWorkdir, firstPromptOf, listSessionsFs, promptsOf } from "../../src/gateway/sessions.ts";
+import { encodeWorkdir, firstPromptOf, listSessionsFs, promptsOf, sessionNamesFs } from "../../src/gateway/sessions.ts";
 
 test("encodeWorkdir turns a path into CC's project-dir name", () => {
   expect(encodeWorkdir("/Users/yoo/z2/squad")).toBe("-Users-yoo-z2-squad");
@@ -45,4 +45,31 @@ test("listSessionsFs lists a project's transcripts most-recent-first with a labe
   expect(out.map((s) => s.id)).toEqual(["new", "old"]);         // most-recent-first
   expect(out[0]!.label).toContain("second task");
   expect(listSessionsFs(home, "/nonexistent")).toEqual([]);     // no dir → empty
+});
+
+test("sessionNamesFs maps sessionId → /rename name, newest file winning on collision", () => {
+  const home = mkdtempSync(join(tmpdir(), "gw-names-"));
+  const dir = join(home, ".claude", "sessions");
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, "111.json"), JSON.stringify({ sessionId: "sA", name: "old-name", updatedAt: 100 }));
+  writeFileSync(join(dir, "222.json"), JSON.stringify({ sessionId: "sA", name: "renamed", updatedAt: 200 })); // newer wins
+  writeFileSync(join(dir, "333.json"), JSON.stringify({ sessionId: "sB", name: "squad-af", nameSource: "derived", updatedAt: 50 }));
+  writeFileSync(join(dir, "bad.json"), "{ not json");           // skipped, no throw
+  const m = sessionNamesFs(home);
+  expect(m.get("sA")).toBe("renamed");
+  expect(m.get("sB")).toBe("squad-af");
+  expect(sessionNamesFs(join(home, "missing"))).toEqual(new Map()); // no dir → empty
+});
+
+test("listSessionsFs prefers the session name (from /rename) over the first prompt", () => {
+  const home = mkdtempSync(join(tmpdir(), "gw-sess-named-"));
+  const pdir = join(home, ".claude", "projects", encodeWorkdir("/w/proj"));
+  const sdir = join(home, ".claude", "sessions");
+  mkdirSync(pdir, { recursive: true });
+  mkdirSync(sdir, { recursive: true });
+  writeFileSync(join(pdir, "sX.jsonl"), '{"type":"user","message":{"content":[{"type":"text","text":"the first prompt"}]}}\n');
+  writeFileSync(join(sdir, "999.json"), JSON.stringify({ sessionId: "sX", name: "gateway-work", updatedAt: 1 }));
+  const out = listSessionsFs(home, "/w/proj");
+  expect(out[0]!.label).toContain("gateway-work");     // the name, not…
+  expect(out[0]!.label).not.toContain("the first prompt"); // …the first prompt
 });
