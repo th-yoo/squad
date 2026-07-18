@@ -5,6 +5,7 @@ export interface SlackPort {
   start(): Promise<void>;
   post(channelName: string, text: string): Promise<string>;
   update(channelName: string, ts: string, text: string): Promise<void>;
+  deleteMessage(channelName: string, ts: string): Promise<void>; // remove a message (e.g. the working indicator)
   onMessage(cb: (m: InboundMsg) => void): void;
   ensureChannel(name: string): Promise<string>; // create-if-missing + self-join; returns channel id
 }
@@ -112,6 +113,9 @@ export function makeBoltSlack(botToken: string, appToken: string): SlackPort {
     },
     async update(channelName, ts, text) {
       await app.client.chat.update({ channel: idOf(channelName), ts, text });
+    },
+    async deleteMessage(channelName, ts) {
+      await app.client.chat.delete({ channel: idOf(channelName), ts });
     },
     onMessage(cb) { cbs.push(cb); },
   };

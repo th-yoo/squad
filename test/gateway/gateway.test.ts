@@ -11,15 +11,17 @@ import type { InboundMsg, SlackPort } from "../../src/gateway/slack.ts";
 function fakeSlack() {
   const posts: Array<{ channel: string; text: string }> = [];
   const updates: Array<{ channel: string; ts: string; text: string }> = [];
+  const deletes: string[] = [];
   let n = 0;
   const port: SlackPort = {
     async start() {},
     async post(channel, text) { posts.push({ channel, text }); return String(++n); },
     async update(channel, ts, text) { updates.push({ channel, ts, text }); },
+    async deleteMessage(_channel, ts) { deletes.push(ts); },
     onMessage() {},
     async ensureChannel(name) { return `C-${name}`; },
   };
-  return { port, posts, updates };
+  return { port, posts, updates, deletes };
 }
 
 function harness(opts: { tmuxHasSession?: boolean; promptAfterPolls?: number; busyPolls?: number; approvalTimeoutMs?: number; sessions?: Array<{ id: string; label: string }>; lastSession?: Record<string, string>; prompts?: string[] } = {}) {
@@ -136,6 +138,18 @@ test("SessionStart with unmapped cwd is ignored", async () => {
   expect(slack.posts).toEqual([]);
 });
 
+test("working indicator: posts ⚙️ while claude is busy, deletes it when idle", async () => {
+  const { gw, hook, transcript, slack } = harness({ tmuxHasSession: true, busyPolls: 1 });
+  await hook({ hook_event_name: "SessionStart", session_id: "s1", transcript_path: transcript, cwd: "/w/proj" });
+  await gw.pumpAll(); // pane busy → post "⚙️ working…"
+  expect(slack.posts.some((p) => p.text.includes("⚙️") && p.text.includes("working"))).toBe(true);
+  const workingTs = slack.posts.at(-1)!;
+  await gw.pumpAll(); // pane idle → delete it
+  expect(slack.deletes.length).toBe(1);
+  await gw.pumpAll(); // still idle → no duplicate post/delete
+  expect(slack.deletes.length).toBe(1);
+});
+
 test("Notification posts 🔔 + pane snapshot", async () => {
   const { gw, hook, transcript, slack } = harness({ tmuxHasSession: true });
   await hook({ hook_event_name: "SessionStart", session_id: "s1", transcript_path: transcript, cwd: "/w/proj" });
@@ -214,7 +228,7 @@ test("!mode cycles and reports the resulting mode from the pane footer", async (
   const posts: Array<{ channel: string; text: string }> = [];
   const slackPort: SlackPort = {
     async start() {}, async post(c, t) { posts.push({ channel: c, text: t }); return "1"; },
-    async update() {}, onMessage() {}, async ensureChannel(n) { return `C-${n}`; },
+    async update() {}, async deleteMessage() {}, onMessage() {}, async ensureChannel(n) { return `C-${n}`; },
   };
   const run: Run = (a) => {
     if (a[0] === "has-session") return { stdout: "", exitCode: sess ? 0 : 1 };

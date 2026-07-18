@@ -107,7 +107,22 @@ export function createGateway(deps: GatewayDeps) {
   async function pumpAll(): Promise<void> {
     for (const id of Object.keys(state.bindings)) {
       try { await pump(id); } catch { /* one session's Slack failure must not starve the others */ }
+      try { await updateWorking(id); } catch { /* the working indicator is best-effort */ }
     }
+  }
+
+  // A live "⚙️ claude is working…" status posted while claude is mid-generation and deleted when it
+  // goes idle — the closest thing to a typing indicator (Slack has no native bot-typing in channels).
+  const workingMsg = new Map<string, string>(); // sessionId → status message ts
+  async function updateWorking(sessionId: string): Promise<void> {
+    const b = state.bindings[sessionId];
+    if (!b) return;
+    const room = routeForChannel(cfg, b.channel)?.room;
+    if (!room) return;
+    const busy = isBusy(capturePane(run, room));
+    const cur = workingMsg.get(sessionId);
+    if (busy && !cur) workingMsg.set(sessionId, await slack.post(b.channel, "⚙️ claude is working…"));
+    else if (!busy && cur) { workingMsg.delete(sessionId); await slack.deleteMessage(b.channel, cur); }
   }
 
   // Awaited by buildHookApp — deterministic ordering (a Stop's pump completes before the hook
