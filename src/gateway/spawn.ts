@@ -18,9 +18,14 @@ export function resolvePane(run: Run, session: string): string {
   return pane;
 }
 
-/** Spawn `claude` detached in `workdir` as tmux session `session`; return its pane id. */
-export function spawnClaudeSession(run: Run, session: string, workdir: string, claudeBin = "claude"): string {
-  const r = run(["new-session", "-d", "-s", session, "-c", workdir, claudeBin]);
+/**
+ * Spawn `claude` detached in `workdir` as tmux session `session`; return its pane id.
+ * SLACK_GATEWAY_SESSION marks this as a gateway-spawned (headless) session so the PreToolUse approval
+ * shim relays tool prompts to Slack ONLY here — a user's own interactive claude (adopted, or started
+ * by hand in a mapped dir) lacks the marker and keeps approving tools in its own pane.
+ */
+export function spawnClaudeSession(run: Run, session: string, workdir: string, claudeArgs: string[] = [], claudeBin = "claude"): string {
+  const r = run(["new-session", "-d", "-s", session, "-c", workdir, "-e", "SLACK_GATEWAY_SESSION=1", claudeBin, ...claudeArgs]);
   if (r.exitCode !== 0) throw new Error(`tmux new-session failed for ${session}: ${r.stdout}`);
   return resolvePane(run, session);
 }
@@ -31,6 +36,45 @@ export function capturePane(run: Run, session: string): string {
   // for has-session/list-panes). An exact session name still takes precedence over prefix matches.
   const r = run(["capture-pane", "-p", "-t", session]);
   return r.exitCode === 0 ? r.stdout : "";
+}
+
+/** The active input box is the last line beginning with the prompt char. */
+export function activeBox(screen: string): string {
+  const lines = screen.split("\n");
+  for (let i = lines.length - 1; i >= 0; i--) if (/^\s*❯/.test(lines[i]!)) return lines[i]!;
+  return "";
+}
+
+/**
+ * Inject a prompt into claude's input and submit it, robustly. The first keystrokes after the TUI
+ * paints are silently dropped, and a naive retry of the *text* duplicates it — so each type attempt
+ * is preceded by C-u (clear the box), and only the submit Enter is retried (an empty-box Enter is a
+ * harmless no-op). Returns false if the text never landed cleanly or never submitted within budget.
+ */
+export async function injectPrompt(
+  run: Run, session: string, text: string, sleep: (ms: number) => Promise<void>,
+): Promise<boolean> {
+  const marker = text.slice(0, 24);
+  // A just-spawned claude shows its empty ❯ box a beat before it actually accepts keystrokes (it's
+  // still painting the startup screen); typing into that window is silently dropped. Settle first,
+  // then retry generously — C-u clears the box before each attempt so a retry can never duplicate.
+  await sleep(600);
+  let typed = false;
+  for (let i = 0; i < 12; i++) {
+    run(["send-keys", "-t", session, "C-u"]);
+    await sleep(150);
+    run(["send-keys", "-t", session, "-l", "--", text]);
+    await sleep(400);
+    const box = activeBox(capturePane(run, session));
+    if (box.includes(marker) && box.split(marker).length === 2) { typed = true; break; } // exactly one copy present
+  }
+  if (!typed) return false;
+  for (let i = 0; i < 8; i++) {
+    run(["send-keys", "-t", session, "Enter"]);
+    await sleep(400);
+    if (!activeBox(capturePane(run, session)).includes(marker)) return true; // box no longer holds it → submitted
+  }
+  return false;
 }
 
 // The READY input box is a line that is just the prompt char and whitespace (claude renders `❯ `).

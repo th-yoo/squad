@@ -8,15 +8,20 @@ const Binding = z.object({
   toolMsgTs: z.string().nullable(),
 });
 export type SessionBinding = z.infer<typeof Binding>;
-export interface GatewayState { bindings: Record<string, SessionBinding>; }
+// lastSession: room → the id of its most recent CC session, so a spawn after a restart can
+// `--resume` it (auto-continue) instead of starting a fresh conversation.
+export interface GatewayState { bindings: Record<string, SessionBinding>; lastSession: Record<string, string>; }
 
 /** Corrupt state must never brick the gateway — transcripts are the source of truth anyway. */
 export function parseState(raw: string | null): GatewayState {
-  if (!raw) return { bindings: {} };
+  const empty = (): GatewayState => ({ bindings: {}, lastSession: {} });
+  if (!raw) return empty();
   let j: unknown;
-  try { j = JSON.parse(raw); } catch { return { bindings: {} }; }
+  try { j = JSON.parse(raw); } catch { return empty(); }
+  const last = z.record(z.string()).safeParse((j as any)?.lastSession);
+  const lastSession = last.success ? last.data : {};
   const p = z.object({ bindings: z.record(Binding) }).safeParse(j);
-  if (p.success) return { bindings: p.data.bindings };
+  if (p.success) return { bindings: p.data.bindings, lastSession };
   // salvage per-binding: keep the valid ones, drop the rest
   const rawB = (j as any)?.bindings;
   const bindings: Record<string, SessionBinding> = {};
@@ -25,7 +30,7 @@ export function parseState(raw: string | null): GatewayState {
       const b = Binding.safeParse(v);
       if (b.success) bindings[k] = b.data;
     }
-  return { bindings };
+  return { bindings, lastSession };
 }
 
 export function serializeState(s: GatewayState): string {

@@ -13,8 +13,6 @@ const RAW = JSON.stringify({
 test("parseGatewayConfig applies defaults and expands ~ in workdirs", () => {
   const cfg = parseGatewayConfig(RAW, HOME);
   expect(cfg.port).toBe(4321);
-  expect(cfg.squadUrl).toBe("http://127.0.0.1:4319");
-  expect(cfg.member).toBe("yoo");
   expect(cfg.allowUsers).toEqual(["U0AAA"]);
   expect(cfg.channels["cc-meta-harness"]!.workdir).toBe("/Users/u/z2/meta-harness");
   expect(cfg.channels["cc-squad"]!.workdir).toBe("/abs/squad");
@@ -45,8 +43,6 @@ test("invalid route entries are dropped, valid ones kept (room must be a squad i
     worse: { room: "x" },                          // missing workdir
   } });
   expect(Object.keys(parseGatewayConfig(raw, HOME).channels)).toEqual(["good"]);
-  // member is a squad id too — invalid values fall back rather than 401 at RPC time
-  expect(parseGatewayConfig(JSON.stringify({ member: "Bad Id!" }), HOME).member).toBe("yoo");
 });
 
 test("a malformed top-level field degrades alone — valid channels survive", () => {

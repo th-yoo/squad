@@ -30,8 +30,6 @@ export function parseGatewayConfig(raw: string | null, home: string): GatewayCon
 
   // Validate each top-level field independently for per-field degradation.
   const port = z.number().int().safeParse((j as Record<string, unknown>).port);
-  const squadUrl = z.string().safeParse((j as Record<string, unknown>).squadUrl);
-  const member = z.string().safeParse((j as Record<string, unknown>).member);
   const allowUsers = z.array(z.string()).safeParse((j as Record<string, unknown>).allowUsers);
   const channelsObj = z.record(z.unknown()).safeParse((j as Record<string, unknown>).channels);
   const projects = z.array(z.string()).safeParse((j as Record<string, unknown>).projects);
@@ -55,9 +53,6 @@ export function parseGatewayConfig(raw: string | null, home: string): GatewayCon
 
   return {
     port: port.success ? port.data : 4321,
-    squadUrl: squadUrl.success ? squadUrl.data : "http://127.0.0.1:4319",
-    // member is a squad id too — an invalid one would only surface as an opaque 401 at RPC time
-    member: member.success && /^[a-z0-9_-]+$/.test(member.data) ? member.data : "yoo",
     allowUsers: allowUsers.success ? allowUsers.data : [],
     channels,
   };

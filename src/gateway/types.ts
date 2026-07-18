@@ -3,9 +3,7 @@ export interface ChannelRoute { room: string; workdir: string; }
 
 export interface GatewayConfig {
   port: number;                              // hook listener (127.0.0.1 only)
-  squadUrl: string;                          // squad daemon base URL
-  member: string;                            // squad member id for inbound sends
-  allowUsers: string[];                      // Slack user ids allowed to drive sessions; empty = deny all
+  allowUsers: string[];                      // Slack user ids allowed to drive sessions; "*" = any human, empty = deny all
   channels: Record<string, ChannelRoute>;    // slack channel NAME (no '#') → route
 }
 
