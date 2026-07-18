@@ -1,7 +1,7 @@
 // test/gateway/spawn.test.ts
 import { test, expect } from "bun:test";
 import type { Run } from "../../src/pty.ts";
-import { sessionExists, spawnClaudeSession, capturePane, waitForPrompt } from "../../src/gateway/spawn.ts";
+import { sessionExists, spawnClaudeSession, capturePane, waitForPrompt, injectPrompt } from "../../src/gateway/spawn.ts";
 
 /** Scripted fake tmux: maps the subcommand (args[0]) to a canned result; records calls. */
 function fakeRun(script: Record<string, { stdout: string; exitCode: number }>): { run: Run; calls: string[][] } {
@@ -62,4 +62,29 @@ test("waitForPrompt does NOT match the trust dialog's ❯, accepts it once, then
 test("capturePane returns pane text, empty on error", () => {
   expect(capturePane(fakeRun({ "capture-pane": { stdout: "hi\n❯", exitCode: 0 } }).run, "r")).toBe("hi\n❯");
   expect(capturePane(fakeRun({}).run, "r")).toBe("");
+});
+
+test("injectPrompt clears+types once (no dup on retry) and submits, surviving a dropped keystroke", async () => {
+  let box = "";
+  const submitted: string[] = [];
+  let typeDropFirst = true;  // model: the first type keystroke after paint is dropped
+  let enterDropFirst = true; // model: the first Enter is dropped too
+  const run: Run = (args) => {
+    const rest = args.slice(1);
+    if (args[0] === "send-keys") {
+      if (rest.includes("C-u")) box = "";
+      else if (rest.includes("--")) { if (typeDropFirst) typeDropFirst = false; else box = rest[rest.indexOf("--") + 1] ?? ""; }
+      else if (rest.includes("Enter")) { if (enterDropFirst) enterDropFirst = false; else { if (box) submitted.push(box); box = ""; } }
+      return { stdout: "", exitCode: 0 };
+    }
+    if (args[0] === "capture-pane") return { stdout: `❯ ${box}\n`, exitCode: 0 };
+    return { stdout: "", exitCode: 1 };
+  };
+  expect(await injectPrompt(run, "s", "hello world", async () => {})).toBe(true);
+  expect(submitted).toEqual(["hello world"]); // typed exactly once, submitted exactly once
+});
+
+test("injectPrompt returns false when the text never lands in the box", async () => {
+  const run: Run = (args) => args[0] === "capture-pane" ? { stdout: "❯ \n", exitCode: 0 } : { stdout: "", exitCode: 0 };
+  expect(await injectPrompt(run, "s", "never appears", async () => {})).toBe(false); // box always empty → give up
 });

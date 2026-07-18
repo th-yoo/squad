@@ -33,6 +33,41 @@ export function capturePane(run: Run, session: string): string {
   return r.exitCode === 0 ? r.stdout : "";
 }
 
+/** The active input box is the last line beginning with the prompt char. */
+export function activeBox(screen: string): string {
+  const lines = screen.split("\n");
+  for (let i = lines.length - 1; i >= 0; i--) if (/^\s*❯/.test(lines[i]!)) return lines[i]!;
+  return "";
+}
+
+/**
+ * Inject a prompt into claude's input and submit it, robustly. The first keystrokes after the TUI
+ * paints are silently dropped, and a naive retry of the *text* duplicates it — so each type attempt
+ * is preceded by C-u (clear the box), and only the submit Enter is retried (an empty-box Enter is a
+ * harmless no-op). Returns false if the text never landed cleanly or never submitted within budget.
+ */
+export async function injectPrompt(
+  run: Run, session: string, text: string, sleep: (ms: number) => Promise<void>,
+): Promise<boolean> {
+  const marker = text.slice(0, 24);
+  let typed = false;
+  for (let i = 0; i < 6; i++) {
+    run(["send-keys", "-t", session, "C-u"]);
+    await sleep(150);
+    run(["send-keys", "-t", session, "-l", "--", text]);
+    await sleep(350);
+    const box = activeBox(capturePane(run, session));
+    if (box.includes(marker) && box.split(marker).length === 2) { typed = true; break; } // exactly one copy present
+  }
+  if (!typed) return false;
+  for (let i = 0; i < 6; i++) {
+    run(["send-keys", "-t", session, "Enter"]);
+    await sleep(400);
+    if (!activeBox(capturePane(run, session)).includes(marker)) return true; // box no longer holds it → submitted
+  }
+  return false;
+}
+
 // The READY input box is a line that is just the prompt char and whitespace (claude renders `❯ `).
 // This deliberately does NOT match the trust dialog's `❯ 1. Yes, I trust this folder` (text after ❯).
 const READY_BOX = /^\s*❯\s*$/m;

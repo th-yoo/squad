@@ -1,22 +1,19 @@
 // src/gateway/index.ts
 import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { ensureServer, homeFrom } from "../serverLifecycle.ts";
 import type { Run } from "../pty.ts";
 import type { ChannelRoute, GatewayConfig } from "./types.ts";
 import { channelForCwd, parseGatewayConfig, routeForChannel } from "./config.ts";
 import { readNew } from "./tail.ts";
 import { renderLine } from "./render.ts";
 import { buildHookApp, type HookEvent } from "./hookServer.ts";
-import { makeSquadClient, type SquadClient } from "./squadClient.ts";
-import { capturePane, resolvePane, sessionExists, spawnClaudeSession, tmuxRun, waitForPrompt } from "./spawn.ts";
+import { capturePane, injectPrompt, sessionExists, spawnClaudeSession, tmuxRun, waitForPrompt } from "./spawn.ts";
 import { chunkText, makeBoltSlack, shouldBridge, type InboundMsg, type SlackPort } from "./slack.ts";
 import { parseState, serializeState, type GatewayState } from "./state.ts";
 
 export interface GatewayDeps {
   cfg: GatewayConfig;
   slack: SlackPort;
-  squad: SquadClient;
   run: Run;
   loadStateRaw(): string | null;
   saveStateRaw(raw: string): void;
@@ -26,7 +23,7 @@ export interface GatewayDeps {
 }
 
 export function createGateway(deps: GatewayDeps) {
-  const { cfg, slack, squad, run } = deps;
+  const { cfg, slack, run } = deps;
   const state: GatewayState = parseState(deps.loadStateRaw());
   const save = () => deps.saveStateRaw(serializeState(state));
   let timer: ReturnType<typeof setInterval> | null = null;
@@ -120,19 +117,17 @@ export function createGateway(deps: GatewayDeps) {
 
   async function deliverInbound(route: ChannelRoute, m: InboundMsg): Promise<void> {
     try {
-      const tmuxUp = sessionExists(run, route.room);
-      const seated = tmuxUp && (await squad.hasPaneMember(route.room));
-      if (!seated) {
-        // Session gone → spawn fresh (a stale-online squad row is fixed by the pane upsert).
-        // Session present but unregistered (manual start, daemon restart, dead-pane remnant) →
-        // ADOPT its pane. Never `kill-session` — the name may be a session the user started.
-        const pane = tmuxUp ? resolvePane(run, route.room) : spawnClaudeSession(run, route.room, route.workdir);
-        if (!tmuxUp && !(await waitForPrompt(run, route.room, deps.promptTimeoutMs, deps.sleep)))
-          throw new Error(`claude in ${route.room} never reached its prompt`);
-        await squad.joinPane(route.room, `${route.room}-agent`, pane, null);
-      }
-      await squad.ensureSeat(route.room);
-      await squad.send(route.room, m.text);
+      // Spawn if the session is gone; otherwise adopt whatever is there (a session the user started,
+      // or a daemon-restart remnant) — never kill it. Injection targets the pane by session name.
+      if (!sessionExists(run, route.room)) spawnClaudeSession(run, route.room, route.workdir);
+      // Always wait for the idle input box before injecting: for a fresh spawn this clears trust +
+      // startup; for an adopted session it avoids typing into a mid-generation turn.
+      if (!(await waitForPrompt(run, route.room, deps.promptTimeoutMs, deps.sleep)))
+        throw new Error(`claude in ${route.room} not ready`);
+      // Direct, clean injection — no squad framing, so claude answers in plain text (mirrored via the
+      // transcript) rather than trying to reply through squad's CLI.
+      if (!(await injectPrompt(run, route.room, m.text, deps.sleep)))
+        throw new Error(`could not submit message to ${route.room}`);
     } catch (err) {
       // the fallback post can itself fail (bot not in channel, Slack outage) — nothing left to tell
       try { await slack.post(m.channelName, `⚠️ delivery failed: ${String((err as Error).message)}`); } catch { /* swallowed */ }
@@ -189,27 +184,10 @@ export async function gatewayMain(): Promise<void> {
   if (!bot || !app) { console.error("slack-gateway: SLACK_BOT_TOKEN and SLACK_APP_TOKEN are required"); process.exit(1); }
   if (Object.keys(cfg.channels).length === 0) console.error(`slack-gateway: no channels mapped in ${cfgPath} — idling`);
 
-  // Auto-start the squad bus like every squad CLI invocation does (serverLifecycle is client-side
-  // plumbing, not server internals). Falls back to cfg.squadUrl if the bus can't come up — inbound
-  // sends then surface as ⚠️ replies until it does.
-  let squadUrl = cfg.squadUrl;
-  try {
-    squadUrl = await ensureServer(homeFrom(process.env), {
-      probe: async (port) => { try { return (await fetch(`http://127.0.0.1:${port}/health`)).ok; } catch { return false; } },
-      start: () => {
-        const compiled = import.meta.path.startsWith("/$bunfs");
-        const cmd = compiled ? [process.execPath, "serve"] : ["bun", new URL("../index.ts", import.meta.url).pathname];
-        Bun.spawn(cmd, { stdout: "ignore", stderr: "ignore", stdin: "ignore" }).unref();
-      },
-      waitMs: 5000, sleep: (ms) => new Promise((r) => setTimeout(r, ms)),
-    });
-  } catch (e) { console.error(`slack-gateway: squad bus not reachable (${String((e as Error).message)})`); }
-
   const slack = makeBoltSlack(bot, app);
   const gw = createGateway({
     cfg,
     slack,
-    squad: makeSquadClient(squadUrl, cfg.member),
     run: tmuxRun,
     loadStateRaw: () => (existsSync(statePath) ? readFileSync(statePath, "utf8") : null),
     saveStateRaw: (raw) => writeFileSync(statePath, raw),
@@ -225,7 +203,7 @@ export async function gatewayMain(): Promise<void> {
     try { await slack.ensureChannel(name); }
     catch (e) { console.error(`slack-gateway: could not provision #${name}: ${String((e as Error).message)}`); }
   }
-  console.log(`slack-gateway: hooks on 127.0.0.1:${cfg.port}, squad at ${squadUrl}, ${Object.keys(cfg.channels).length} channel(s)`);
+  console.log(`slack-gateway: hooks on 127.0.0.1:${cfg.port}, ${Object.keys(cfg.channels).length} channel(s)`);
 }
 
 if (import.meta.main) await gatewayMain();
