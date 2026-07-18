@@ -208,6 +208,7 @@ export function createGateway(deps: GatewayDeps) {
       if (!(await injectPrompt(run, route.room, m.text, deps.sleep)))
         throw new Error(`could not submit message to ${route.room}`);
     } catch (err) {
+      if (m.ts) void slack.react(m.channelName, m.ts, "x").catch(() => {}); // ❌ on the failed message
       // the fallback post can itself fail (bot not in channel, Slack outage) — nothing left to tell
       try { await slack.post(m.channelName, `⚠️ delivery failed: ${String((err as Error).message)}`); } catch { /* swallowed */ }
     }
@@ -332,6 +333,7 @@ export function createGateway(deps: GatewayDeps) {
       if (/^(n|no|deny|reject|3)$/.test(t)) { pending("deny"); return Promise.resolve(); }
       // anything else → fall through and treat it as a normal new prompt
     }
+    if (m.ts) void slack.react(m.channelName, m.ts, "eyes").catch(() => {}); // 👀 acknowledge receipt
     return enqueueDelivery(route, m);
   }
 

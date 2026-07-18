@@ -12,16 +12,18 @@ function fakeSlack() {
   const posts: Array<{ channel: string; text: string }> = [];
   const updates: Array<{ channel: string; ts: string; text: string }> = [];
   const deletes: string[] = [];
+  const reactions: Array<{ ts: string; emoji: string }> = [];
   let n = 0;
   const port: SlackPort = {
     async start() {},
     async post(channel, text) { posts.push({ channel, text }); return String(++n); },
     async update(channel, ts, text) { updates.push({ channel, ts, text }); },
     async deleteMessage(_channel, ts) { deletes.push(ts); },
+    async react(_channel, ts, emoji) { reactions.push({ ts, emoji }); },
     onMessage() {},
     async ensureChannel(name) { return `C-${name}`; },
   };
-  return { port, posts, updates, deletes };
+  return { port, posts, updates, deletes, reactions };
 }
 
 function harness(opts: { tmuxHasSession?: boolean; promptAfterPolls?: number; busyPolls?: number; approvalTimeoutMs?: number; sessions?: Array<{ id: string; label: string }>; lastSession?: Record<string, string>; prompts?: string[] } = {}) {
@@ -83,6 +85,25 @@ test("inbound Slack message spawns tmux+claude and injects the text directly int
     .toEqual(["new-session", "-d", "-s", "proj", "-c", "/w/proj", "-e", "SLACK_GATEWAY_SESSION=1", "claude"]);
   // the message was typed + submitted into the pane (no squad framing)
   expect(submitted).toEqual(["run the tests"]);
+});
+
+test("reactions: 👀 acknowledges a received message the instant it's accepted", async () => {
+  const { gw, slack } = harness({ tmuxHasSession: true });
+  await gw.handleInbound({ channelName: "cc-proj", user: "U1", text: "do it", ts: "111.1" });
+  expect(slack.reactions.some((r) => r.ts === "111.1" && r.emoji === "eyes")).toBe(true);
+});
+
+test("reactions: ❌ is added when delivery fails", async () => {
+  const slack = fakeSlack();
+  const run: Run = (a) => a[0] === "new-session" ? { stdout: "", exitCode: 1 } : { stdout: "", exitCode: a[0] === "has-session" ? 1 : 0 };
+  const cfg = parseGatewayConfig(JSON.stringify({ allowUsers: ["U1"], channels: { "cc-proj": { room: "proj", workdir: "/w/proj" } } }), "/Users/u");
+  const gw = createGateway({
+    cfg, slack: slack.port, run, loadStateRaw: () => null, saveStateRaw: () => {},
+    sleep: async () => {}, pollMs: 1000, promptTimeoutMs: 1000, approvalTimeoutMs: 50, listSessions: () => [], listSessionPrompts: () => [],
+  });
+  await gw.handleInbound({ channelName: "cc-proj", user: "U1", text: "do it", ts: "222.2" }); // new-session fails → throws
+  expect(slack.reactions.some((r) => r.ts === "222.2" && r.emoji === "eyes")).toBe(true); // acknowledged
+  expect(slack.reactions.some((r) => r.ts === "222.2" && r.emoji === "x")).toBe(true);    // then failed
 });
 
 test("inbound from non-allowlisted user, unmapped channel, or message subtype is dropped", async () => {
@@ -228,7 +249,7 @@ test("!mode cycles and reports the resulting mode from the pane footer", async (
   const posts: Array<{ channel: string; text: string }> = [];
   const slackPort: SlackPort = {
     async start() {}, async post(c, t) { posts.push({ channel: c, text: t }); return "1"; },
-    async update() {}, async deleteMessage() {}, onMessage() {}, async ensureChannel(n) { return `C-${n}`; },
+    async update() {}, async deleteMessage() {}, async react() {}, onMessage() {}, async ensureChannel(n) { return `C-${n}`; },
   };
   const run: Run = (a) => {
     if (a[0] === "has-session") return { stdout: "", exitCode: sess ? 0 : 1 };

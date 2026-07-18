@@ -1,11 +1,13 @@
-/** Raw-enough inbound event: subtype/bot_id ride along so the shouldBridge policy can see them. */
-export interface InboundMsg { channelName: string; user: string; text: string; subtype?: string; bot_id?: string; }
+/** Raw-enough inbound event: subtype/bot_id ride along so the shouldBridge policy can see them; ts is
+ *  the message timestamp, used to react to it (acknowledgment). */
+export interface InboundMsg { channelName: string; user: string; text: string; ts?: string; subtype?: string; bot_id?: string; }
 
 export interface SlackPort {
   start(): Promise<void>;
   post(channelName: string, text: string): Promise<string>;
   update(channelName: string, ts: string, text: string): Promise<void>;
   deleteMessage(channelName: string, ts: string): Promise<void>; // remove a message (e.g. the working indicator)
+  react(channelName: string, ts: string, emoji: string): Promise<void>; // add an emoji reaction to a message
   onMessage(cb: (m: InboundMsg) => void): void;
   ensureChannel(name: string): Promise<string>; // create-if-missing + self-join; returns channel id
 }
@@ -61,7 +63,7 @@ export function makeBoltSlack(botToken: string, appToken: string): SlackPort {
       app.event("message", async ({ event }: { event: any }) => {
         const name = nameById.get(event.channel);
         if (!name) return;
-        for (const cb of cbs) cb({ channelName: name, user: event.user ?? "", text: event.text ?? "", subtype: event.subtype, bot_id: event.bot_id });
+        for (const cb of cbs) cb({ channelName: name, user: event.user ?? "", text: event.text ?? "", ts: event.ts, subtype: event.subtype, bot_id: event.bot_id });
       });
       await app.start();
       let cursor: string | undefined;
@@ -116,6 +118,10 @@ export function makeBoltSlack(botToken: string, appToken: string): SlackPort {
     },
     async deleteMessage(channelName, ts) {
       await app.client.chat.delete({ channel: idOf(channelName), ts });
+    },
+    async react(channelName, ts, emoji) {
+      try { await app.client.reactions.add({ channel: idOf(channelName), timestamp: ts, name: emoji }); }
+      catch (e: any) { if (e?.data?.error !== "already_reacted") throw e; } // idempotent
     },
     onMessage(cb) { cbs.push(cb); },
   };
