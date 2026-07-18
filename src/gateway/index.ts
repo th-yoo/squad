@@ -194,6 +194,19 @@ export function createGateway(deps: GatewayDeps) {
     }
   }
 
+  // Serialize deliveries per room. Any path that injects — a normal message, a fast second message,
+  // OR a control-command re-send (`!history <n>`) — MUST go through here, or two injectPrompt runs on
+  // the same pane interleave and corrupt claude's input (stuck box). Self-cleaning promise chain.
+  const inbound = new Map<string, Promise<void>>();
+  function enqueueDelivery(route: ChannelRoute, m: InboundMsg): Promise<void> {
+    const prev = inbound.get(route.room) ?? Promise.resolve();
+    const next = prev.catch(() => {}).then(() => deliverInbound(route, m));
+    const settled = next.finally(() => { if (inbound.get(route.room) === settled) inbound.delete(route.room); });
+    inbound.set(route.room, settled);
+    settled.catch(() => {}); // rejection reaches callers via `next`; `settled` must not surface as unhandled
+    return next;
+  }
+
   // One in-flight handleInbound body per ROOM, chained rather than run concurrently (same
   // promise-chain-per-key pattern as `pumping` above): a second message arriving during the
   // first's spawn + waitForPrompt window (up to promptTimeoutMs, 15s in prod) would otherwise see
@@ -230,7 +243,7 @@ export function createGateway(deps: GatewayDeps) {
         if (!list || n < 1 || n > list.length) { await slack.post(channel, "run `!history` first to list, then `!history <n>`"); return; }
         const text = list[n - 1]!;
         await slack.post(channel, `↩️ re-sending: ${text.slice(0, 80)}`);
-        await deliverInbound(route, { channelName: channel, user: "", text }); // inject it like a normal message
+        await enqueueDelivery(route, { channelName: channel, user: "", text }); // serialized like a normal message
         return;
       }
       const prompts = deps.listSessionPrompts(route.workdir, sid).slice(-10); // last 10
@@ -286,12 +299,11 @@ export function createGateway(deps: GatewayDeps) {
     await slack.post(channel, confirm);
   }
 
-  const inbound = new Map<string, Promise<void>>();
   function handleInbound(m: InboundMsg): Promise<void> {
     if (!shouldBridge(m, cfg.allowUsers)) return Promise.resolve(); // whole event — subtype/bot_id filtering is live here
     const route = routeForChannel(cfg, m.channelName);
     if (!route) return Promise.resolve();
-    // Control commands (!help/!resume/!status/!mode/!stop/!keys) — immediate, no prompt injection.
+    // Control commands (!help/!auto/!history/!resume/!status/!mode/!stop/!keys) — no prompt injection.
     if (m.text.trim().startsWith("!")) return handleControl(route, m.channelName, m.text.trim());
     // If a tool approval is pending on this channel, a bare y/n answers it (not a new prompt).
     const pending = pendingApprovals.get(m.channelName);
@@ -301,12 +313,7 @@ export function createGateway(deps: GatewayDeps) {
       if (/^(n|no|deny|reject|3)$/.test(t)) { pending("deny"); return Promise.resolve(); }
       // anything else → fall through and treat it as a normal new prompt
     }
-    const prev = inbound.get(route.room) ?? Promise.resolve();
-    const next = prev.catch(() => {}).then(() => deliverInbound(route, m));
-    const settled = next.finally(() => { if (inbound.get(route.room) === settled) inbound.delete(route.room); });
-    inbound.set(route.room, settled);
-    settled.catch(() => {}); // next's rejection is delivered to callers via the returned promise; settled must not surface as unhandled
-    return next;
+    return enqueueDelivery(route, m);
   }
 
   return {

@@ -107,12 +107,16 @@ export async function waitForPrompt(
   run: Run, session: string, timeoutMs: number,
   sleep: (ms: number) => Promise<void>, nowFn: () => number = Date.now,
 ): Promise<boolean> {
-  const deadline = nowFn() + timeoutMs;
+  let deadline = nowFn() + timeoutMs;
   let trustAccepted = false;
   while (true) {
     const screen = capturePane(run, session);
     if (isIdlePrompt(screen)) return true; // idle box, NOT mid-generation
-    if (!trustAccepted && TRUST_DIALOG.test(screen)) {
+    // While claude is ACTIVELY working, keep waiting — a long task (minutes) shouldn't time out. The
+    // timeout only bounds a NOT-busy, NOT-ready state (a stuck/blank startup) — reset it each time we
+    // see progress so a message sent mid-turn queues until the turn finishes.
+    if (BUSY_MARKER.test(screen)) deadline = nowFn() + timeoutMs;
+    else if (!trustAccepted && TRUST_DIALOG.test(screen)) {
       run(["send-keys", "-t", session, "Enter"]); // accept the highlighted "Yes, I trust this folder"
       trustAccepted = true;
     }

@@ -100,6 +100,18 @@ test("waitForPrompt does not treat a busy claude (empty box + 'esc to interrupt'
   expect(n).toBe(3); // waited past the 2 busy polls
 });
 
+test("waitForPrompt keeps waiting through a long busy task (resets the timeout while busy)", async () => {
+  let n = 0;
+  // busy for 100 polls (a long turn), then idle — far longer than the 300ms nominal timeout
+  const run: Run = (args) => args[0] === "capture-pane"
+    ? { stdout: ++n <= 100 ? "working…\n❯ \n  esc to interrupt\n" : "done\n❯ \n", exitCode: 0 }
+    : { stdout: "", exitCode: 0 };
+  let clock = 0;
+  const ok = await waitForPrompt(run, "r", 300, async () => { clock += 250; }, () => clock);
+  expect(ok).toBe(true);       // did NOT time out despite busy time >> 300ms
+  expect(n).toBe(101);         // waited the whole task out
+});
+
 test("injectPrompt returns false when the text never lands in the box", async () => {
   const run: Run = (args) => args[0] === "capture-pane" ? { stdout: "❯ \n", exitCode: 0 } : { stdout: "", exitCode: 0 };
   expect(await injectPrompt(run, "s", "never appears", async () => {})).toBe(false); // box always empty → give up
