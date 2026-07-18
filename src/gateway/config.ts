@@ -6,6 +6,21 @@ const Route = z.object({ room: z.string().regex(/^[a-z0-9_-]+$/), workdir: z.str
 
 const expand = (p: string, home: string) => (p === "~" || p.startsWith("~/")) ? home + p.slice(1) : p;
 
+/**
+ * A project workdir derives its squad room and Slack channel by convention:
+ *   ~/z2/meta-harness → room "meta-harness" → channel "cc-meta-harness".
+ * basename is lowercased and non-[a-z0-9_-] runs collapse to '-' so room satisfies squad's id
+ * pattern and channel satisfies Slack's naming rules. Returns null if nothing usable remains.
+ */
+export function deriveRoute(workdir: string, home: string): { channel: string; route: ChannelRoute } | null {
+  // strip trailing slash so the stored workdir matches CC's cwd exactly (channelForCwd is exact-match)
+  const abs = expand(workdir, home).replace(/\/+$/, "");
+  const base = abs.split("/").pop() ?? "";
+  const room = base.toLowerCase().replace(/[^a-z0-9_-]+/g, "-").replace(/^-+|-+$/g, "");
+  if (!room) return null;
+  return { channel: `cc-${room}`, route: { room, workdir: abs } };
+}
+
 /** Parse the gateway config file body. Invalid raw → safe empty config; invalid routes → dropped. */
 export function parseGatewayConfig(raw: string | null, home: string): GatewayConfig {
   let j: unknown = {};
@@ -18,12 +33,20 @@ export function parseGatewayConfig(raw: string | null, home: string): GatewayCon
   const member = z.string().safeParse((j as Record<string, unknown>).member);
   const allowUsers = z.array(z.string()).safeParse((j as Record<string, unknown>).allowUsers);
   const channelsObj = z.record(z.unknown()).safeParse((j as Record<string, unknown>).channels);
+  const projects = z.array(z.string()).safeParse((j as Record<string, unknown>).projects);
 
   const channels: Record<string, ChannelRoute> = {};
+  // Explicit channels first (they win on name collision), then convention-derived projects.
   if (channelsObj.success) {
     for (const [name, r] of Object.entries(channelsObj.data)) {
       const v = Route.safeParse(r);
       if (v.success) channels[name] = { room: v.data.room, workdir: expand(v.data.workdir, home) };
+    }
+  }
+  if (projects.success) {
+    for (const workdir of projects.data) {
+      const d = deriveRoute(workdir, home);
+      if (d && !channels[d.channel]) channels[d.channel] = d.route;
     }
   }
 

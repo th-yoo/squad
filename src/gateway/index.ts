@@ -205,9 +205,10 @@ export async function gatewayMain(): Promise<void> {
     });
   } catch (e) { console.error(`slack-gateway: squad bus not reachable (${String((e as Error).message)})`); }
 
+  const slack = makeBoltSlack(bot, app);
   const gw = createGateway({
     cfg,
-    slack: makeBoltSlack(bot, app),
+    slack,
     squad: makeSquadClient(squadUrl, cfg.member),
     run: tmuxRun,
     loadStateRaw: () => (existsSync(statePath) ? readFileSync(statePath, "utf8") : null),
@@ -218,6 +219,12 @@ export async function gatewayMain(): Promise<void> {
   });
   Bun.serve({ hostname: "127.0.0.1", port: cfg.port, fetch: gw.hookApp, idleTimeout: 0 });
   await gw.start();
+  // Auto-provision configured channels (create-if-missing + self-join) now that the Slack client is
+  // live. Per-channel failures are logged, not fatal — a scope gap on one channel shouldn't sink the rest.
+  for (const name of Object.keys(cfg.channels)) {
+    try { await slack.ensureChannel(name); }
+    catch (e) { console.error(`slack-gateway: could not provision #${name}: ${String((e as Error).message)}`); }
+  }
   console.log(`slack-gateway: hooks on 127.0.0.1:${cfg.port}, squad at ${squadUrl}, ${Object.keys(cfg.channels).length} channel(s)`);
 }
 

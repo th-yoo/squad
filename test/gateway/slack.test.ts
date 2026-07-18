@@ -24,3 +24,12 @@ test("shouldBridge: rejects bots, subtypes, and empty text", () => {
   expect(shouldBridge({ user: "U1", text: "" }, ["U1"])).toBe(false);
   expect(shouldBridge({ user: "U1" }, ["U1"])).toBe(false);
 });
+
+test("shouldBridge: allowUsers ['*'] allows any real user but still rejects bots/subtypes/empty", () => {
+  expect(shouldBridge({ user: "U_ANY", text: "hi" }, ["*"])).toBe(true);
+  expect(shouldBridge({ user: "U_OTHER", text: "hi" }, ["*"])).toBe(true);
+  expect(shouldBridge({ user: "U1", text: "hi", bot_id: "B1" }, ["*"])).toBe(false); // no echo loop
+  expect(shouldBridge({ user: "U1", text: "hi", subtype: "message_changed" }, ["*"])).toBe(false);
+  expect(shouldBridge({ text: "hi" }, ["*"])).toBe(false); // no user id
+  expect(shouldBridge({ user: "U1", text: "" }, ["*"])).toBe(false);
+});
