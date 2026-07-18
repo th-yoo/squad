@@ -17,19 +17,29 @@ const expand = (p: string, home: string) => (p === "~" || p.startsWith("~/")) ? 
 export function parseGatewayConfig(raw: string | null, home: string): GatewayConfig {
   let j: unknown = {};
   if (raw !== null) { try { j = JSON.parse(raw); } catch { j = {}; } }
-  const p = Cfg.safeParse(j);
-  const c = p.success ? p.data : {};
+  if (typeof j !== "object" || j === null) j = {};
+
+  // Validate each top-level field independently for per-field degradation.
+  const port = z.number().int().safeParse((j as Record<string, unknown>).port);
+  const squadUrl = z.string().safeParse((j as Record<string, unknown>).squadUrl);
+  const member = z.string().safeParse((j as Record<string, unknown>).member);
+  const allowUsers = z.array(z.string()).safeParse((j as Record<string, unknown>).allowUsers);
+  const channelsObj = z.record(z.unknown()).safeParse((j as Record<string, unknown>).channels);
+
   const channels: Record<string, ChannelRoute> = {};
-  for (const [name, r] of Object.entries(c.channels ?? {})) {
-    const v = Route.safeParse(r);
-    if (v.success) channels[name] = { room: v.data.room, workdir: expand(v.data.workdir, home) };
+  if (channelsObj.success) {
+    for (const [name, r] of Object.entries(channelsObj.data)) {
+      const v = Route.safeParse(r);
+      if (v.success) channels[name] = { room: v.data.room, workdir: expand(v.data.workdir, home) };
+    }
   }
+
   return {
-    port: c.port ?? 4321,
-    squadUrl: c.squadUrl ?? "http://127.0.0.1:4319",
+    port: port.success ? port.data : 4321,
+    squadUrl: squadUrl.success ? squadUrl.data : "http://127.0.0.1:4319",
     // member is a squad id too — an invalid one would only surface as an opaque 401 at RPC time
-    member: c.member && /^[a-z0-9_-]+$/.test(c.member) ? c.member : "yoo",
-    allowUsers: c.allowUsers ?? [],
+    member: member.success && /^[a-z0-9_-]+$/.test(member.data) ? member.data : "yoo",
+    allowUsers: allowUsers.success ? allowUsers.data : [],
     channels,
   };
 }

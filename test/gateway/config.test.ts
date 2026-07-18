@@ -48,3 +48,11 @@ test("invalid route entries are dropped, valid ones kept (room must be a squad i
   // member is a squad id too — invalid values fall back rather than 401 at RPC time
   expect(parseGatewayConfig(JSON.stringify({ member: "Bad Id!" }), HOME).member).toBe("yoo");
 });
+
+test("a malformed top-level field degrades alone — valid channels survive", () => {
+  const raw = JSON.stringify({ port: "not-a-number", allowUsers: "nope", channels: { good: { room: "ok", workdir: "/w" } } });
+  const cfg = parseGatewayConfig(raw, HOME);
+  expect(cfg.port).toBe(4321);
+  expect(cfg.allowUsers).toEqual([]);
+  expect(Object.keys(cfg.channels)).toEqual(["good"]);
+});
