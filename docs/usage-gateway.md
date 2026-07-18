@@ -77,6 +77,7 @@ directly, and mirrors via the transcript.
 |---|---|
 | `!help` | list the commands |
 | `!auto` | toggle tool auto-approve — `!auto on` runs tools without asking; `!auto off` requires 🔐 approval |
+| `!history` | list recent prompts in the current session; `!history <n>` re-sends one |
 | `!resume` | list this project's past sessions; `!resume <n>` continues one |
 | `!status` | post a snapshot of the current claude pane |
 | `!stop` (or `!esc`) | interrupt the current task (sends `Esc`) |

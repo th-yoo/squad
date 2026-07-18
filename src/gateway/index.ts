@@ -10,12 +10,13 @@ import { buildHookApp, type HookEvent } from "./hookServer.ts";
 import { capturePane, injectPrompt, sessionExists, spawnClaudeSession, tmuxRun, waitForPrompt } from "./spawn.ts";
 import { chunkText, makeBoltSlack, shouldBridge, type InboundMsg, type SlackPort } from "./slack.ts";
 import { parseState, serializeState, type GatewayState } from "./state.ts";
-import { listSessionsFs } from "./sessions.ts";
+import { listSessionsFs, sessionPromptsFs } from "./sessions.ts";
 
 const HELP_TEXT = [
   "*slack-gateway commands*",
   "`!help` — this list",
   "`!auto` — toggle tool auto-approve (on = run tools without asking; off = 🔐 approve each)",
+  "`!history` — list recent prompts; `!history <n>` re-sends one",
   "`!resume` — list past sessions; `!resume <n>` continues one",
   "`!status` — post a snapshot of the current claude pane",
   "`!stop` (or `!esc`) — interrupt the current task (sends Esc)",
@@ -37,6 +38,7 @@ export interface GatewayDeps {
   promptTimeoutMs: number;
   approvalTimeoutMs: number; // how long a PreToolUse hook waits for a Slack y/n before defaulting to deny
   listSessions(workdir: string): Array<{ id: string; label: string }>; // past CC sessions, most-recent-first
+  listSessionPrompts(workdir: string, sessionId: string): string[]; // one session's user prompts, in order
 }
 
 export function createGateway(deps: GatewayDeps) {
@@ -49,6 +51,8 @@ export function createGateway(deps: GatewayDeps) {
   const pendingApprovals = new Map<string, (d: "allow" | "deny") => void>();
   // Last `!resume` listing per channel, so `!resume <n>` maps a number back to a session id.
   const resumeLists = new Map<string, string[]>();
+  // Last `!history` listing per channel, so `!history <n>` maps a number back to a prompt.
+  const historyLists = new Map<string, string[]>();
 
   async function pumpOnce(sessionId: string): Promise<void> {
     const b = state.bindings[sessionId];
@@ -217,6 +221,24 @@ export function createGateway(deps: GatewayDeps) {
         : "🔐 auto-approve OFF — I'll ask before each tool");
       return;
     }
+    if (c === "history") {
+      const sid = state.lastSession[room];
+      if (!sid) { await slack.post(channel, `no history yet for \`${room}\` — send a message first`); return; }
+      if (args[0] && /^\d+$/.test(args[0])) { // re-send prompt n
+        const list = historyLists.get(channel);
+        const n = parseInt(args[0], 10);
+        if (!list || n < 1 || n > list.length) { await slack.post(channel, "run `!history` first to list, then `!history <n>`"); return; }
+        const text = list[n - 1]!;
+        await slack.post(channel, `↩️ re-sending: ${text.slice(0, 80)}`);
+        await deliverInbound(route, { channelName: channel, user: "", text }); // inject it like a normal message
+        return;
+      }
+      const prompts = deps.listSessionPrompts(route.workdir, sid).slice(-10); // last 10
+      if (!prompts.length) { await slack.post(channel, "no prompts in this session yet"); return; }
+      historyLists.set(channel, prompts);
+      await slack.post(channel, [`*recent prompts in \`${room}\`* — \`!history <n>\` to re-send:`, ...prompts.map((p, i) => `${i + 1}. ${p.slice(0, 70)}`)].join("\n"));
+      return;
+    }
     if (c === "resume") {
       if (args[0] && /^\d+$/.test(args[0])) { // pick one from the last listing
         const ids = resumeLists.get(channel);
@@ -327,6 +349,7 @@ export async function gatewayMain(): Promise<void> {
     promptTimeoutMs: 90_000, // a fresh claude can render nothing for 15-30s+ while it loads MCP servers
     approvalTimeoutMs: 240_000, // 4 min to answer a tool-approval in Slack before it auto-denies
     listSessions: (workdir) => listSessionsFs(process.env.HOME ?? homedir(), workdir),
+    listSessionPrompts: (workdir, sid) => sessionPromptsFs(process.env.HOME ?? homedir(), workdir, sid),
   });
   Bun.serve({ hostname: "127.0.0.1", port: cfg.port, fetch: gw.hookApp, idleTimeout: 0 });
   await gw.start();

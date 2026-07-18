@@ -25,6 +25,31 @@ export function firstPromptOf(transcript: string): string {
   return "(no prompt)";
 }
 
+/** Every real user prompt in a transcript, in order — skips tool-results, empties, legacy squad
+ *  framing, and `!` control commands (which aren't prompts). */
+export function promptsOf(transcript: string): string[] {
+  const out: string[] = [];
+  for (const line of transcript.split("\n")) {
+    if (!line.trim()) continue;
+    let o: any;
+    try { o = JSON.parse(line); } catch { continue; }
+    if (o?.type !== "user") continue;
+    const c = o.message?.content;
+    const s = typeof c === "string"
+      ? c
+      : Array.isArray(c) ? c.map((b) => (b?.type === "text" ? String(b.text ?? "") : "")).join(" ") : "";
+    const t = s.replace(/\s+/g, " ").trim();
+    if (t && !t.startsWith("[squad") && !t.startsWith("!")) out.push(t);
+  }
+  return out;
+}
+
+/** User prompts of one session, read from its transcript file. */
+export function sessionPromptsFs(home: string, workdir: string, sessionId: string): string[] {
+  const path = `${home}/.claude/projects/${encodeWorkdir(workdir)}/${sessionId}.jsonl`;
+  try { return promptsOf(readFileSync(path, "utf8")); } catch { return []; }
+}
+
 const hhmm = (ms: number): string => {
   const d = new Date(ms);
   const p = (n: number) => String(n).padStart(2, "0");

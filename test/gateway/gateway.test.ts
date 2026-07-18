@@ -22,7 +22,7 @@ function fakeSlack() {
   return { port, posts, updates };
 }
 
-function harness(opts: { tmuxHasSession?: boolean; promptAfterPolls?: number; approvalTimeoutMs?: number; sessions?: Array<{ id: string; label: string }>; lastSession?: Record<string, string> } = {}) {
+function harness(opts: { tmuxHasSession?: boolean; promptAfterPolls?: number; approvalTimeoutMs?: number; sessions?: Array<{ id: string; label: string }>; lastSession?: Record<string, string>; prompts?: string[] } = {}) {
   const dir = mkdtempSync(join(tmpdir(), "gw-int-"));
   const transcript = join(dir, "t.jsonl");
   writeFileSync(transcript, "");
@@ -63,6 +63,7 @@ function harness(opts: { tmuxHasSession?: boolean; promptAfterPolls?: number; ap
     loadStateRaw: () => stateRaw, saveStateRaw: (r) => { stateRaw = r; },
     sleep: async () => {}, pollMs: 1000, promptTimeoutMs: 1000, approvalTimeoutMs: opts.approvalTimeoutMs ?? 5000,
     listSessions: () => opts.sessions ?? [],
+    listSessionPrompts: () => opts.prompts ?? [],
   });
   const hook = (body: unknown) => gw.hookApp(new Request("http://x/hook", { method: "POST", body: JSON.stringify(body) }));
   return { gw, hook, transcript, slack, tmuxCalls, submitted, getState: () => stateRaw };
@@ -151,6 +152,24 @@ test("control commands: !help lists, !stop/!mode/!keys send raw keys (no prompt 
   expect(slack.posts.at(-1)!.text).toContain("pane:");
   expect(slack.posts.at(-1)!.text).toContain("❯"); // the fake pane snapshot includes the prompt
   expect(submitted).toEqual([]); // control commands never inject a prompt
+});
+
+test("!history lists recent prompts, and !history <n> re-sends one into the pane", async () => {
+  const prompts = ["run the tests", "fix the lint error", "what changed?"];
+  const { gw, slack, submitted } = harness({ tmuxHasSession: true, lastSession: { proj: "s1" }, prompts });
+  await gw.handleInbound(inbound("!history"));
+  const list = slack.posts.at(-1)!.text;
+  expect(list).toContain("1. run the tests");
+  expect(list).toContain("3. what changed?");
+  await gw.handleInbound(inbound("!history 2"));
+  expect(slack.posts.at(-1)!.text).toContain("re-sending: fix the lint error");
+  expect(submitted).toEqual(["fix the lint error"]); // prompt 2 injected as a real message
+});
+
+test("!history with no session says so; !history <n> without a prior list explains", async () => {
+  const { gw, slack } = harness({ tmuxHasSession: true }); // no lastSession
+  await gw.handleInbound(inbound("!history"));
+  expect(slack.posts.at(-1)!.text).toContain("no history yet");
 });
 
 test("!resume lists past sessions, and !resume <n> resumes that session id (kills any live pane first)", async () => {
@@ -304,7 +323,7 @@ test("state survives restart: offset persists so nothing is replayed", async () 
     slack: slack2.port,
     run: () => ({ stdout: "", exitCode: 1 }),
     loadStateRaw: () => h.getState(), saveStateRaw: () => {},
-    sleep: async () => {}, pollMs: 1000, promptTimeoutMs: 1000, approvalTimeoutMs: 50, listSessions: () => [],
+    sleep: async () => {}, pollMs: 1000, promptTimeoutMs: 1000, approvalTimeoutMs: 50, listSessions: () => [], listSessionPrompts: () => [],
   });
   await gw2.pumpAll();
   expect(slack2.posts).toEqual([]); // already-mirrored turn not repeated
