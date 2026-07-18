@@ -4,24 +4,33 @@ Full-duplex Slack ↔ Claude Code bridge. Design: `docs/superpowers/specs/2026-0
 
 ## One-time setup
 
-**1. Slack app** (api.slack.com/apps → create, from scratch):
+**1. Slack app** (api.slack.com/apps → create, from a manifest is fastest):
 - Enable **Socket Mode** (this is why no public IP is needed) → create an app-level token with
   scope `connections:write` → `SLACK_APP_TOKEN` (xapp-…).
-- OAuth bot scopes: `chat:write`, `channels:history`, `channels:read` (add `groups:history`,
-  `groups:read` for private channels) → install to workspace → `SLACK_BOT_TOKEN` (xoxb-…).
+- OAuth bot scopes: `chat:write`, `channels:history`, `channels:read`, `groups:history`,
+  `groups:read`, plus **`channels:manage`** (so the gateway can auto-create `#cc-*` channels).
+  Install to workspace → `SLACK_BOT_TOKEN` (xoxb-…).
 - Event Subscriptions → subscribe to bot event `message.channels` (and `message.groups` if private).
-- Create the channels (e.g. `#cc-meta-harness`) and **/invite the bot** to each.
+- Channels are **auto-created and joined** from your config (below) on `squad gateway serve` — you
+  don't create or invite them by hand. (A channel that already exists but the bot isn't in needs the
+  `channels:join` scope, or a manual `/invite`.)
 
-**2. Gateway config** — `~/.squad/slack-gateway.json`:
+**2. Gateway config** — `~/.squad/slack-gateway.json`. List your project workdirs; the room and
+channel are derived by convention (`~/z2/meta-harness` → room `meta-harness` → channel
+`#cc-meta-harness`):
 ```json
 {
-  "allowUsers": ["U0XXXXXXX"],
-  "channels": {
-    "cc-meta-harness": { "room": "meta-harness", "workdir": "~/z2/meta-harness" }
-  }
+  "allowUsers": ["*"],
+  "projects": ["~/z2/meta-harness", "~/z2/squad"]
 }
 ```
-(`allowUsers`: your Slack member id — profile → three-dot menu → Copy member ID. Empty list = deny all.)
+- `allowUsers`: `["*"]` allows any human in the workspace (bot/edited messages are always ignored, so
+  there's no echo loop); a list of member ids (`["U0XXXXXXX"]`, profile → ⋯ → Copy member ID)
+  restricts to those; `[]` denies all. Use `["*"]` only when you're the sole human in the workspace.
+- Need an explicit name or a workdir whose basename collides with another? Add a `"channels"` map
+  (`{ "cc-foo": { "room": "foo", "workdir": "…" } }`) — explicit entries win over derived ones.
+
+Tokens go in the environment, not this file — see **Run**.
 
 **3. Claude Code hooks** — merge into `~/.claude/settings.json` (`$SQUAD_REPO` = this repo's path):
 ```json

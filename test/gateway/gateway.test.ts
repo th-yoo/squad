@@ -20,6 +20,7 @@ function fakeSlack() {
     async post(channel, text) { posts.push({ channel, text }); return String(++n); },
     async update(channel, ts, text) { updates.push({ channel, ts, text }); },
     onMessage() {},
+    async ensureChannel(name) { return `C-${name}`; },
   };
   return { port, posts, updates };
 }

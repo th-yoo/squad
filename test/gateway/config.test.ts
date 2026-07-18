@@ -1,5 +1,5 @@
 import { test, expect } from "bun:test";
-import { parseGatewayConfig, routeForChannel, channelForCwd } from "../../src/gateway/config.ts";
+import { parseGatewayConfig, routeForChannel, channelForCwd, deriveRoute } from "../../src/gateway/config.ts";
 
 const HOME = "/Users/u";
 const RAW = JSON.stringify({
@@ -55,4 +55,49 @@ test("a malformed top-level field degrades alone — valid channels survive", ()
   expect(cfg.port).toBe(4321);
   expect(cfg.allowUsers).toEqual([]);
   expect(Object.keys(cfg.channels)).toEqual(["good"]);
+});
+
+test("deriveRoute: workdir → cc-<basename> channel + basename room, tilde-expanded", () => {
+  expect(deriveRoute("~/z2/meta-harness", HOME)).toEqual({
+    channel: "cc-meta-harness",
+    route: { room: "meta-harness", workdir: "/Users/u/z2/meta-harness" },
+  });
+  expect(deriveRoute("/abs/Squad/", HOME)).toEqual({          // trailing slash + uppercase normalized
+    channel: "cc-squad",
+    route: { room: "squad", workdir: "/abs/Squad" },
+  });
+  expect(deriveRoute("/", HOME)).toBeNull();                  // no basename → nothing usable
+});
+
+test("projects list auto-derives channels; explicit channels win on name collision", () => {
+  const raw = JSON.stringify({
+    allowUsers: ["*"],
+    projects: ["~/z2/meta-harness", "~/z2/squad"],
+    channels: { "cc-squad": { room: "squad", workdir: "/custom/squad" } },
+  });
+  const cfg = parseGatewayConfig(raw, HOME);
+  expect(cfg.allowUsers).toEqual(["*"]);
+  expect(cfg.channels["cc-meta-harness"]).toEqual({ room: "meta-harness", workdir: "/Users/u/z2/meta-harness" });
+  // explicit cc-squad entry is kept; the derived one does not overwrite it
+  expect(cfg.channels["cc-squad"]).toEqual({ room: "squad", workdir: "/custom/squad" });
+  expect(Object.keys(cfg.channels).sort()).toEqual(["cc-meta-harness", "cc-squad"]);
+});
+
+test("channelForCwd resolves a project-derived workdir back to its channel", () => {
+  const cfg = parseGatewayConfig(JSON.stringify({ projects: ["~/z2/squad"] }), HOME);
+  expect(channelForCwd(cfg, "/Users/u/z2/squad")).toBe("cc-squad");
+});
+
+test("a malformed projects field degrades alone — port/channels unaffected", () => {
+  const raw = JSON.stringify({ projects: "not-an-array", channels: { good: { room: "ok", workdir: "/w" } } });
+  const cfg = parseGatewayConfig(raw, HOME);
+  expect(cfg.port).toBe(4321);
+  expect(Object.keys(cfg.channels)).toEqual(["good"]); // no crash, derived block just skipped
+});
+
+test("deriveRoute caps a very long basename so cc-<room> stays within Slack's 80-char limit", () => {
+  const long = "/p/" + "a".repeat(120);
+  const d = deriveRoute(long, HOME)!;
+  expect(d.channel.length).toBeLessThanOrEqual(80);
+  expect(d.channel.startsWith("cc-")).toBe(true);
 });
