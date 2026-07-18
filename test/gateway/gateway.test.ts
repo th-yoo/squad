@@ -224,6 +224,24 @@ test("PreToolUse relays a 🔐 approval to Slack; a 'y' reply returns permission
   expect(decision.hookSpecificOutput).toEqual({ hookEventName: "PreToolUse", permissionDecision: "allow" });
 });
 
+test("!auto on makes PreToolUse allow immediately without a Slack prompt; !auto off restores 🔐", async () => {
+  const { gw, hook, transcript, slack } = harness();
+  await hook({ hook_event_name: "SessionStart", session_id: "s1", transcript_path: transcript, cwd: "/w/proj" });
+  await gw.handleInbound(inbound("!auto on"));
+  expect(slack.posts.at(-1)!.text).toContain("auto-approve ON");
+  const postsBefore = slack.posts.length;
+  const decision = JSON.parse(await (await hook({ hook_event_name: "PreToolUse", session_id: "s1", tool_name: "Bash", tool_input: { command: "git log" } })).text());
+  expect(decision.hookSpecificOutput.permissionDecision).toBe("allow"); // allowed without asking
+  expect(slack.posts.length).toBe(postsBefore); // no 🔐 posted
+  // turn it back off → PreToolUse relays again (a 'y' allows)
+  await gw.handleInbound(inbound("!auto off"));
+  const respP = hook({ hook_event_name: "PreToolUse", session_id: "s1", tool_name: "Bash", tool_input: { command: "ls" } });
+  await new Promise((r) => setTimeout(r, 0));
+  expect(slack.posts.some((p) => p.text.startsWith("🔐"))).toBe(true); // now it asks
+  await gw.handleInbound(inbound("y"));
+  expect(JSON.parse(await (await respP).text()).hookSpecificOutput.permissionDecision).toBe("allow");
+});
+
 test("PreToolUse 'n' reply denies; an unbound session gets {ok} (CC's normal flow)", async () => {
   const { gw, hook, transcript, slack } = harness();
   await hook({ hook_event_name: "SessionStart", session_id: "s1", transcript_path: transcript, cwd: "/w/proj" });

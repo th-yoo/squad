@@ -67,13 +67,16 @@ directly, and mirrors via the transcript.
 - Assistant prose is mirrored in full; tool calls appear as one updating `⚡` message per turn.
 - When claude wants to run a mutating tool, a `🔐` prompt appears — reply `y` to allow or `n` to deny
   (auto-denies after 240s). Bare `y`/`n` in a channel with a pending approval answers it; anything
-  else is treated as a new prompt.
+  else is treated as a new prompt. Send `!auto on` to skip these and let tools run freely (and
+  `!auto off` to go back). Note: claude's own Shift+Tab "auto-accept" only covers *edits*, not Bash —
+  the gateway's `!auto` is what controls whether Bash/tools need Slack approval.
 
 ### Control commands (`!`-prefixed → raw keystrokes, sent immediately even while claude is busy)
 
 | Command | Effect |
 |---|---|
 | `!help` | list the commands |
+| `!auto` | toggle tool auto-approve — `!auto on` runs tools without asking; `!auto off` requires 🔐 approval |
 | `!resume` | list this project's past sessions; `!resume <n>` continues one |
 | `!status` | post a snapshot of the current claude pane |
 | `!stop` (or `!esc`) | interrupt the current task (sends `Esc`) |

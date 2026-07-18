@@ -10,18 +10,21 @@ const Binding = z.object({
 export type SessionBinding = z.infer<typeof Binding>;
 // lastSession: room → the id of its most recent CC session, so a spawn after a restart can
 // `--resume` it (auto-continue) instead of starting a fresh conversation.
-export interface GatewayState { bindings: Record<string, SessionBinding>; lastSession: Record<string, string>; }
+// autoApprove: channel → skip the 🔐 Slack approval and allow tools immediately (per-channel `!auto`).
+export interface GatewayState { bindings: Record<string, SessionBinding>; lastSession: Record<string, string>; autoApprove: Record<string, boolean>; }
 
 /** Corrupt state must never brick the gateway — transcripts are the source of truth anyway. */
 export function parseState(raw: string | null): GatewayState {
-  const empty = (): GatewayState => ({ bindings: {}, lastSession: {} });
+  const empty = (): GatewayState => ({ bindings: {}, lastSession: {}, autoApprove: {} });
   if (!raw) return empty();
   let j: unknown;
   try { j = JSON.parse(raw); } catch { return empty(); }
   const last = z.record(z.string()).safeParse((j as any)?.lastSession);
   const lastSession = last.success ? last.data : {};
+  const auto = z.record(z.boolean()).safeParse((j as any)?.autoApprove);
+  const autoApprove = auto.success ? auto.data : {};
   const p = z.object({ bindings: z.record(Binding) }).safeParse(j);
-  if (p.success) return { bindings: p.data.bindings, lastSession };
+  if (p.success) return { bindings: p.data.bindings, lastSession, autoApprove };
   // salvage per-binding: keep the valid ones, drop the rest
   const rawB = (j as any)?.bindings;
   const bindings: Record<string, SessionBinding> = {};
@@ -30,7 +33,7 @@ export function parseState(raw: string | null): GatewayState {
       const b = Binding.safeParse(v);
       if (b.success) bindings[k] = b.data;
     }
-  return { bindings, lastSession };
+  return { bindings, lastSession, autoApprove };
 }
 
 export function serializeState(s: GatewayState): string {

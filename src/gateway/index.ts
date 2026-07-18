@@ -15,6 +15,7 @@ import { listSessionsFs } from "./sessions.ts";
 const HELP_TEXT = [
   "*slack-gateway commands*",
   "`!help` — this list",
+  "`!auto` — toggle tool auto-approve (on = run tools without asking; off = 🔐 approve each)",
   "`!resume` — list past sessions; `!resume <n>` continues one",
   "`!status` — post a snapshot of the current claude pane",
   "`!stop` (or `!esc`) — interrupt the current task (sends Esc)",
@@ -116,6 +117,8 @@ export function createGateway(deps: GatewayDeps) {
       if (e.hook_event_name === "PreToolUse") {
         const b = state.bindings[e.session_id];
         if (!b) return; // not a bridged session → {ok}, which CC ignores → its normal permission flow
+        if (state.autoApprove[b.channel]) // `!auto on` — run tools without asking
+          return JSON.stringify({ hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "allow" } });
         const tool = e.tool_name ?? "a tool";
         const detail = summarizeToolUse(tool, (e.tool_input ?? {}) as Record<string, unknown>);
         await slack.post(b.channel, `🔐 claude wants to run *${tool}*${detail ? `: ${detail}` : ""}\nReply \`y\` to allow or \`n\` to deny.`);
@@ -205,6 +208,15 @@ export function createGateway(deps: GatewayDeps) {
     const c = (cmd ?? "").toLowerCase();
     const noSession = `⚠️ no live \`${room}\` session yet — send a message to start one`;
     if (c === "help" || c === "") { await slack.post(channel, HELP_TEXT); return; }
+    if (c === "auto") {
+      const on = args[0] ? /^(on|yes|1|true)$/i.test(args[0]) : !state.autoApprove[channel]; // toggle if no arg
+      state.autoApprove[channel] = on; save();
+      if (on) pendingApprovals.get(channel)?.("allow"); // unblock a currently-waiting 🔐, if any
+      await slack.post(channel, on
+        ? "✅ auto-approve ON — tools run without asking (`!auto off` to require approval)"
+        : "🔐 auto-approve OFF — I'll ask before each tool");
+      return;
+    }
     if (c === "resume") {
       if (args[0] && /^\d+$/.test(args[0])) { // pick one from the last listing
         const ids = resumeLists.get(channel);
