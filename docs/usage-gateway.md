@@ -74,6 +74,7 @@ directly, and mirrors via the transcript.
 | Command | Effect |
 |---|---|
 | `!help` | list the commands |
+| `!status` | post a snapshot of the current claude pane |
 | `!stop` (or `!esc`) | interrupt the current task (sends `Esc`) |
 | `!mode` | cycle permission mode (`Shift+Tab`) |
 | `!keys <k> …` | send raw tmux keys — e.g. `!keys 1`, `!keys Down Down Enter`, `!keys C-c` |

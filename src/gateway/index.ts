@@ -14,6 +14,7 @@ import { parseState, serializeState, type GatewayState } from "./state.ts";
 const HELP_TEXT = [
   "*slack-gateway commands*",
   "`!help` — this list",
+  "`!status` — post a snapshot of the current claude pane",
   "`!stop` (or `!esc`) — interrupt the current task (sends Esc)",
   "`!mode` — cycle permission mode (Shift+Tab)",
   "`!keys <k> …` — send raw keys, e.g. `!keys 1`, `!keys Down Down Enter`, `!keys C-c`",
@@ -188,6 +189,12 @@ export function createGateway(deps: GatewayDeps) {
     const [cmd, ...args] = text.slice(1).trim().split(/\s+/);
     const c = (cmd ?? "").toLowerCase();
     if (c === "help" || c === "") { await slack.post(channel, HELP_TEXT); return; }
+    if (c === "status") {
+      if (!sessionExists(run, room)) { await slack.post(channel, `⚠️ no live \`${room}\` session yet — send a message to start one`); return; }
+      const snap = capturePane(run, room).split("\n").slice(-30).join("\n").trim().slice(-3000);
+      await slack.post(channel, `🖥 \`${room}\` pane:\n\`\`\`\n${snap}\n\`\`\``);
+      return;
+    }
     // Resolve the keystrokes + confirmation first (usage/unknown errors need no live session).
     let keys: string[] | null = null;
     let confirm = "";

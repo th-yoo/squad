@@ -146,6 +146,9 @@ test("control commands: !help lists, !stop/!mode/!keys send raw keys (no prompt 
   expect(tmuxCalls.some((c) => c[0] === "send-keys" && c.includes("BTab"))).toBe(true);
   await gw.handleInbound(inbound("!keys Down Enter"));
   expect(tmuxCalls.some((c) => c[0] === "send-keys" && c.at(-2) === "Down" && c.at(-1) === "Enter")).toBe(true);
+  await gw.handleInbound(inbound("!status"));
+  expect(slack.posts.at(-1)!.text).toContain("pane:");
+  expect(slack.posts.at(-1)!.text).toContain("❯"); // the fake pane snapshot includes the prompt
   expect(submitted).toEqual([]); // control commands never inject a prompt
 });
 
