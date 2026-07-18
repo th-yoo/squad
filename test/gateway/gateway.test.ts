@@ -136,6 +136,29 @@ test("Notification posts 🔔 + pane snapshot", async () => {
   expect(slack.posts[0]!.text).toContain("❯");
 });
 
+test("control commands: !help lists, !stop/!mode/!keys send raw keys (no prompt injection)", async () => {
+  const { gw, tmuxCalls, submitted, slack } = harness({ tmuxHasSession: true });
+  await gw.handleInbound(inbound("!help"));
+  expect(slack.posts.at(-1)!.text).toContain("!stop");
+  await gw.handleInbound(inbound("!stop"));
+  expect(tmuxCalls.at(-1)).toEqual(["send-keys", "-t", "proj", "Escape"]); // slack.post isn't a tmux call, so Escape is last
+  await gw.handleInbound(inbound("!mode"));
+  expect(tmuxCalls.some((c) => c[0] === "send-keys" && c.includes("BTab"))).toBe(true);
+  await gw.handleInbound(inbound("!keys Down Enter"));
+  expect(tmuxCalls.some((c) => c[0] === "send-keys" && c.at(-2) === "Down" && c.at(-1) === "Enter")).toBe(true);
+  expect(submitted).toEqual([]); // control commands never inject a prompt
+});
+
+test("control commands: !keys with no args and unknown !cmd explain, !stop with no session warns", async () => {
+  const { gw, slack } = harness(); // no session
+  await gw.handleInbound(inbound("!keys"));
+  expect(slack.posts.at(-1)!.text).toContain("usage:");
+  await gw.handleInbound(inbound("!bogus"));
+  expect(slack.posts.at(-1)!.text).toContain("unknown command");
+  await gw.handleInbound(inbound("!stop"));
+  expect(slack.posts.at(-1)!.text).toContain("no live");
+});
+
 test("PreToolUse relays a 🔐 approval to Slack; a 'y' reply returns permissionDecision allow", async () => {
   const { gw, hook, transcript, slack } = harness();
   await hook({ hook_event_name: "SessionStart", session_id: "s1", transcript_path: transcript, cwd: "/w/proj" });

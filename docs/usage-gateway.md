@@ -69,6 +69,18 @@ directly, and mirrors via the transcript.
   (auto-denies after 240s). Bare `y`/`n` in a channel with a pending approval answers it; anything
   else is treated as a new prompt.
 
+### Control commands (`!`-prefixed → raw keystrokes, sent immediately even while claude is busy)
+
+| Command | Effect |
+|---|---|
+| `!help` | list the commands |
+| `!stop` (or `!esc`) | interrupt the current task (sends `Esc`) |
+| `!mode` | cycle permission mode (`Shift+Tab`) |
+| `!keys <k> …` | send raw tmux keys — e.g. `!keys 1`, `!keys Down Down Enter`, `!keys C-c` |
+
+Anything without a leading `!` is sent to claude as a prompt — including `/slash` commands and skills
+(`/compact`, `/context`, "use the systematic-debugging skill", etc.).
+
 ## Smoke checklist (manual)
 
 1. `squad gateway serve` → logs `hooks on 127.0.0.1:4321`.

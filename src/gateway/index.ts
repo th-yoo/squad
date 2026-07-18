@@ -11,6 +11,17 @@ import { capturePane, injectPrompt, sessionExists, spawnClaudeSession, tmuxRun, 
 import { chunkText, makeBoltSlack, shouldBridge, type InboundMsg, type SlackPort } from "./slack.ts";
 import { parseState, serializeState, type GatewayState } from "./state.ts";
 
+const HELP_TEXT = [
+  "*slack-gateway commands*",
+  "`!help` — this list",
+  "`!stop` (or `!esc`) — interrupt the current task (sends Esc)",
+  "`!mode` — cycle permission mode (Shift+Tab)",
+  "`!keys <k> …` — send raw keys, e.g. `!keys 1`, `!keys Down Down Enter`, `!keys C-c`",
+  "",
+  "Any message without `!` goes to claude as a prompt — including `/slash` commands and skills.",
+  "When a 🔐 tool approval is pending, a bare `y`/`n` answers it.",
+].join("\n");
+
 export interface GatewayDeps {
   cfg: GatewayConfig;
   slack: SlackPort;
@@ -170,11 +181,35 @@ export function createGateway(deps: GatewayDeps) {
   // chain and returns early. Self-cleans the map entry via `settled` once the chain drains, and
   // pins a no-op `.catch` on `settled` so the cleanup promise itself never surfaces as an
   // unhandled rejection (mirrors `pumping`'s handling exactly).
+  // `!`-prefixed control commands map to raw keystrokes, sent immediately (bypassing the idle-gate
+  // and the inbound serialization chain) so they can interrupt or drive a busy TUI. Everything else
+  // is a normal prompt. tmux key NAMES here (Escape/BTab/…), not `-l` literal text.
+  async function handleControl(room: string, channel: string, text: string): Promise<void> {
+    const [cmd, ...args] = text.slice(1).trim().split(/\s+/);
+    const c = (cmd ?? "").toLowerCase();
+    if (c === "help" || c === "") { await slack.post(channel, HELP_TEXT); return; }
+    // Resolve the keystrokes + confirmation first (usage/unknown errors need no live session).
+    let keys: string[] | null = null;
+    let confirm = "";
+    if (c === "stop" || c === "esc") { keys = ["Escape"]; confirm = "⏹ sent Esc — interrupting the current task"; }
+    else if (c === "mode") { keys = ["BTab"]; confirm = "🔀 cycled mode (Shift+Tab)"; }
+    else if (c === "keys") {
+      if (!args.length) { await slack.post(channel, "usage: `!keys <key> [key …]` — e.g. `!keys 1` or `!keys Down Enter`"); return; }
+      keys = args; confirm = `⌨️ sent: ${args.join(" ")}`;
+    } else { await slack.post(channel, `⚠️ unknown command \`!${cmd}\` — try \`!help\``); return; }
+    // Sending keys needs a live pane.
+    if (!sessionExists(run, room)) { await slack.post(channel, `⚠️ no live \`${room}\` session yet — send a message to start one`); return; }
+    run(["send-keys", "-t", room, ...keys]);
+    await slack.post(channel, confirm);
+  }
+
   const inbound = new Map<string, Promise<void>>();
   function handleInbound(m: InboundMsg): Promise<void> {
     if (!shouldBridge(m, cfg.allowUsers)) return Promise.resolve(); // whole event — subtype/bot_id filtering is live here
     const route = routeForChannel(cfg, m.channelName);
     if (!route) return Promise.resolve();
+    // Control commands (!stop/!mode/!keys/!help) — raw keystrokes, immediate, no prompt injection.
+    if (m.text.trim().startsWith("!")) return handleControl(route.room, m.channelName, m.text.trim());
     // If a tool approval is pending on this channel, a bare y/n answers it (not a new prompt).
     const pending = pendingApprovals.get(m.channelName);
     if (pending) {
