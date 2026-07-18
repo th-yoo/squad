@@ -1,7 +1,7 @@
 // test/gateway/spawn.test.ts
 import { test, expect } from "bun:test";
 import type { Run } from "../../src/pty.ts";
-import { sessionExists, spawnClaudeSession, capturePane, waitForPrompt, injectPrompt } from "../../src/gateway/spawn.ts";
+import { sessionExists, spawnClaudeSession, capturePane, waitForPrompt, injectPrompt, isBusy, isIdlePrompt } from "../../src/gateway/spawn.ts";
 
 /** Scripted fake tmux: maps the subcommand (args[0]) to a canned result; records calls. */
 function fakeRun(script: Record<string, { stdout: string; exitCode: number }>): { run: Run; calls: string[][] } {
@@ -9,6 +9,41 @@ function fakeRun(script: Record<string, { stdout: string; exitCode: number }>): 
   const run: Run = (args) => { calls.push(args); return script[args[0]!] ?? { stdout: "", exitCode: 1 }; };
   return { run, calls };
 }
+
+// Regression: claude's ANSWER prose can contain a busy phrase (here it literally explained the
+// gateway's "esc to interrupt" heuristic). That must NOT be read as "still generating" — the busy
+// state lives only in the live footer just above/below the input box, not in the transcript.
+const IDLE_PANE_WITH_BUSY_PROSE = [
+  "  We detect generation with heuristics like esc to interrupt) and best-effort",
+  "  mirroring of the transcript.",
+  "",
+  "✻ Worked for 14m 36s",
+  "                                       ✘ Auto-update failed · Run claude doctor",
+  "────────────────────────────────────────────────────────────────────────────────",
+  "❯ Add this comparison to the gateway docs",
+  "────────────────────────────────────────────────────────────────────────────────",
+  "  ⏵⏵ auto mode on (shift+tab to cycle) · ← for agents",
+].join("\n");
+
+const BUSY_PANE = [
+  "  Reading the plan and starting on the first task now.",
+  "",
+  "✻ Synthesizing… (8s · ↓ 1.2k tokens · esc to interrupt)",
+  "────────────────────────────────────────────────────────────────────────────────",
+  "❯ ",
+  "────────────────────────────────────────────────────────────────────────────────",
+  "  ⏵⏵ auto mode on (shift+tab to cycle) · ← for agents",
+].join("\n");
+
+test("isBusy ignores a busy phrase in claude's answer prose (reads only the live footer)", () => {
+  expect(isBusy(IDLE_PANE_WITH_BUSY_PROSE)).toBe(false); // idle despite 'esc to interrupt' in the prose
+  expect(isIdlePrompt(IDLE_PANE_WITH_BUSY_PROSE)).toBe(true);
+});
+
+test("isBusy still detects the live working footer just above the input box", () => {
+  expect(isBusy(BUSY_PANE)).toBe(true);
+  expect(isIdlePrompt(BUSY_PANE)).toBe(false);
+});
 
 test("sessionExists maps has-session exit code", () => {
   expect(sessionExists(fakeRun({ "has-session": { stdout: "", exitCode: 0 } }).run, "r")).toBe(true);

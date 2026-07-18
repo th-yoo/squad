@@ -74,7 +74,7 @@ export async function injectPrompt(
     await sleep(400);
     const screen = capturePane(run, session);
     // submitted when the box no longer holds our text, OR claude has started generating on it
-    if (!activeBox(screen).includes(marker) || BUSY_MARKER.test(screen)) return true;
+    if (!activeBox(screen).includes(marker) || isBusy(screen)) return true;
   }
   return false;
 }
@@ -87,9 +87,26 @@ const TRUST_DIALOG = /trust this folder|Yes, I trust/i;
 // so an empty box alone does NOT mean "ready to submit". (Calibrated like squad's pty.ts busy-gate.)
 export const BUSY_MARKER = /esc to interrupt|Synthesizing…|Compacting|Cancelling/i;
 
-/** claude is mid-generation (running a tool / thinking). */
+// The live working line ("✻ …· esc to interrupt)") renders just ABOVE the input box; claude's answer
+// PROSE scrolls above THAT. Matching the busy marker against the whole pane misreads prose that
+// merely contains a busy phrase (e.g. claude explaining this very heuristic, or pasting a footer) as
+// "still generating" — which then wedges waitForPrompt until it times out and delivery fails, and
+// makes the gateway post a spurious "…is queued" while claude is actually idle. So anchor on the
+// input box and scan only a few lines up from it plus everything below — the live TUI chrome, never
+// the transcript. FOOTER_LOOKBACK spans the status line's usual distance above the box (status line
+// + optional "✘ Auto-update failed" notice + top border) with a little slack.
+const FOOTER_LOOKBACK = 5;
+export function liveFooter(screen: string): string {
+  const lines = screen.replace(/\s+$/, "").split("\n");
+  let box = -1;
+  for (let i = lines.length - 1; i >= 0; i--) if (/^\s*❯/.test(lines[i]!)) { box = i; break; }
+  const from = box >= 0 ? Math.max(0, box - FOOTER_LOOKBACK) : Math.max(0, lines.length - 12);
+  return lines.slice(from).join("\n");
+}
+
+/** claude is mid-generation (running a tool / thinking) — read from the live footer, NOT the prose. */
 export function isBusy(screen: string): boolean {
-  return BUSY_MARKER.test(screen);
+  return BUSY_MARKER.test(liveFooter(screen));
 }
 
 /**
@@ -98,7 +115,7 @@ export function isBusy(screen: string): boolean {
  * send), claude is not mid-generation, and it's not sitting on the trust dialog.
  */
 export function isIdlePrompt(screen: string): boolean {
-  return activeBox(screen) !== "" && !BUSY_MARKER.test(screen) && !TRUST_DIALOG.test(screen);
+  return activeBox(screen) !== "" && !isBusy(screen) && !TRUST_DIALOG.test(screen);
 }
 
 /**
@@ -120,7 +137,7 @@ export async function waitForPrompt(
     // While claude is ACTIVELY working, keep waiting — a long task (minutes) shouldn't time out. The
     // timeout only bounds a NOT-busy, NOT-ready state (a stuck/blank startup) — reset it each time we
     // see progress so a message sent mid-turn queues until the turn finishes.
-    if (BUSY_MARKER.test(screen)) deadline = nowFn() + timeoutMs;
+    if (isBusy(screen)) deadline = nowFn() + timeoutMs;
     else if (!trustAccepted && TRUST_DIALOG.test(screen)) {
       run(["send-keys", "-t", session, "Enter"]); // accept the highlighted "Yes, I trust this folder"
       trustAccepted = true;
