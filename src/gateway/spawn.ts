@@ -26,22 +26,39 @@ export function spawnClaudeSession(run: Run, session: string, workdir: string, c
 }
 
 export function capturePane(run: Run, session: string): string {
-  const r = run(["capture-pane", "-p", "-t", `=${session}`]);
+  // NB: target the bare session name, NOT `=${session}`. On tmux 3.7b (macOS) `capture-pane -t =name`
+  // returns EMPTY (the `=` exact-match prefix breaks pane resolution for capture-pane, though it works
+  // for has-session/list-panes). An exact session name still takes precedence over prefix matches.
+  const r = run(["capture-pane", "-p", "-t", session]);
   return r.exitCode === 0 ? r.stdout : "";
 }
+
+// The READY input box is a line that is just the prompt char and whitespace (claude renders `❯ `).
+// This deliberately does NOT match the trust dialog's `❯ 1. Yes, I trust this folder` (text after ❯).
+const READY_BOX = /^\s*❯\s*$/m;
+// First-run gate for an untrusted directory; default-highlighted option is "Yes, I trust this folder".
+const TRUST_DIALOG = /trust this folder|Yes, I trust/i;
 
 /**
  * A freshly spawned claude takes seconds to reach its input prompt; squad's delivery would
  * force-inject after its 4s deadline into a not-yet-ready TUI and the keystrokes would be lost.
- * So the gateway holds the first send until the ❯ prompt is visible (or timeoutMs elapses).
+ * So the gateway holds the first send until the empty input box is visible (or timeoutMs elapses).
+ * If claude opens on the "trust this folder?" dialog (untrusted workdir), accept it once (Enter on the
+ * default "Yes") and keep waiting for the real input box.
  */
 export async function waitForPrompt(
   run: Run, session: string, timeoutMs: number,
   sleep: (ms: number) => Promise<void>, nowFn: () => number = Date.now,
 ): Promise<boolean> {
   const deadline = nowFn() + timeoutMs;
+  let trustAccepted = false;
   while (true) {
-    if (capturePane(run, session).includes("❯")) return true;
+    const screen = capturePane(run, session);
+    if (READY_BOX.test(screen)) return true;
+    if (!trustAccepted && TRUST_DIALOG.test(screen)) {
+      run(["send-keys", "-t", session, "Enter"]); // accept the highlighted "Yes, I trust this folder"
+      trustAccepted = true;
+    }
     if (nowFn() >= deadline) return false;
     await sleep(250);
   }

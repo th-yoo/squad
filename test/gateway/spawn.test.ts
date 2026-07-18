@@ -31,7 +31,7 @@ test("spawnClaudeSession throws when tmux fails or pane can't be resolved", () =
   expect(() => spawnClaudeSession(noPane.run, "r", "/w")).toThrow(/pane/);
 });
 
-test("waitForPrompt polls capture-pane until ❯ appears; times out to false", async () => {
+test("waitForPrompt polls until the empty input box appears; times out to false", async () => {
   let n = 0;
   const run: Run = (args) => args[0] === "capture-pane"
     ? { stdout: ++n >= 3 ? "welcome\n❯ \n" : "starting…\n", exitCode: 0 }
@@ -41,6 +41,22 @@ test("waitForPrompt polls capture-pane until ❯ appears; times out to false", a
   const never: Run = () => ({ stdout: "starting…", exitCode: 0 });
   let clock = 0;
   expect(await waitForPrompt(never, "r", 100, async () => { clock += 60; }, () => clock)).toBe(false);
+});
+
+test("waitForPrompt does NOT match the trust dialog's ❯, accepts it once, then matches the real box", async () => {
+  const trust = "  Is this a project you trust?\n❯ 1. Yes, I trust this folder\n  2. No, exit\n";
+  const ready = "welcome\n❯ \n";
+  const calls: string[][] = [];
+  let step = 0;
+  const run: Run = (args) => {
+    calls.push(args);
+    if (args[0] !== "capture-pane") return { stdout: "", exitCode: 0 }; // send-keys
+    return { stdout: step++ === 0 ? trust : ready, exitCode: 0 };       // trust screen first, then ready
+  };
+  expect(await waitForPrompt(run, "r", 1000, async () => {})).toBe(true);
+  // exactly one Enter was sent to accept trust, targeting the bare session name (not =r)
+  const enters = calls.filter((c) => c[0] === "send-keys");
+  expect(enters).toEqual([["send-keys", "-t", "r", "Enter"]]);
 });
 
 test("capturePane returns pane text, empty on error", () => {
