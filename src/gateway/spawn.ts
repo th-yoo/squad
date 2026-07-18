@@ -72,7 +72,9 @@ export async function injectPrompt(
   for (let i = 0; i < 8; i++) {
     run(["send-keys", "-t", session, "Enter"]);
     await sleep(400);
-    if (!activeBox(capturePane(run, session)).includes(marker)) return true; // box no longer holds it → submitted
+    const screen = capturePane(run, session);
+    // submitted when the box no longer holds our text, OR claude has started generating on it
+    if (!activeBox(screen).includes(marker) || BUSY_MARKER.test(screen)) return true;
   }
   return false;
 }
@@ -82,6 +84,14 @@ export async function injectPrompt(
 const READY_BOX = /^\s*❯\s*$/m;
 // First-run gate for an untrusted directory; default-highlighted option is "Yes, I trust this folder".
 const TRUST_DIALOG = /trust this folder|Yes, I trust/i;
+// claude is generating when this shows — the input box is still drawn (you can queue-type into it),
+// so an empty box alone does NOT mean "ready to submit". (Calibrated like squad's pty.ts busy-gate.)
+export const BUSY_MARKER = /esc to interrupt|Synthesizing…|Compacting|Cancelling/i;
+
+/** Idle = the empty input box is showing AND claude is not mid-generation. */
+export function isIdlePrompt(screen: string): boolean {
+  return READY_BOX.test(screen) && !BUSY_MARKER.test(screen);
+}
 
 /**
  * A freshly spawned claude takes seconds to reach its input prompt; squad's delivery would
@@ -98,7 +108,7 @@ export async function waitForPrompt(
   let trustAccepted = false;
   while (true) {
     const screen = capturePane(run, session);
-    if (READY_BOX.test(screen)) return true;
+    if (isIdlePrompt(screen)) return true; // idle box, NOT mid-generation
     if (!trustAccepted && TRUST_DIALOG.test(screen)) {
       run(["send-keys", "-t", session, "Enter"]); // accept the highlighted "Yes, I trust this folder"
       trustAccepted = true;

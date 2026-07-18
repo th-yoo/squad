@@ -90,6 +90,16 @@ test("injectPrompt clears+types once (no dup on retry) and submits, surviving a 
   expect(submitted).toEqual(["hello world"]); // typed exactly once, submitted exactly once
 });
 
+test("waitForPrompt does not treat a busy claude (empty box + 'esc to interrupt') as ready", async () => {
+  let n = 0;
+  // busy for the first 2 polls (box shown but generating), then genuinely idle
+  const run: Run = (args) => args[0] === "capture-pane"
+    ? { stdout: ++n <= 2 ? "working…\n❯ \n  esc to interrupt\n" : "done\n❯ \n", exitCode: 0 }
+    : { stdout: "", exitCode: 0 };
+  expect(await waitForPrompt(run, "r", 2000, async () => {})).toBe(true);
+  expect(n).toBe(3); // waited past the 2 busy polls
+});
+
 test("injectPrompt returns false when the text never lands in the box", async () => {
   const run: Run = (args) => args[0] === "capture-pane" ? { stdout: "❯ \n", exitCode: 0 } : { stdout: "", exitCode: 0 };
   expect(await injectPrompt(run, "s", "never appears", async () => {})).toBe(false); // box always empty → give up
