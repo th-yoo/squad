@@ -99,6 +99,7 @@ instead of the reaction stand-in. It drives the same project panes as the channe
 | Command | Effect |
 |---|---|
 | `!help` | list the commands |
+| `!new` | start a fresh session for this room; `!new <path>` creates a project at `<path>` (mkdir + `#cc-<basename>` + persisted to config) and opens CC there — from the DM it also points this thread at it |
 | `!auto` | toggle tool auto-approve — `!auto on` runs tools without asking; `!auto off` requires 🔐 approval |
 | `!history` | list recent prompts in the current session; `!history <n>` re-sends one |
 | `!resume` | list this project's past sessions; `!resume <n>` continues one |

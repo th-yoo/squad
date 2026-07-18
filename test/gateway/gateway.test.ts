@@ -1,6 +1,6 @@
 // test/gateway/gateway.test.ts
 import { test, expect } from "bun:test";
-import { mkdtempSync, writeFileSync, appendFileSync } from "node:fs";
+import { mkdtempSync, writeFileSync, appendFileSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { parseGatewayConfig } from "../../src/gateway/config.ts";
@@ -266,6 +266,42 @@ test("approvals are room-keyed: 🔐 posts to the active DM thread and a y from 
   await gw.handleAssistantInbound(dm("y")); // answer from the DM
   const res = await (await decision).json() as any;
   expect(res.hookSpecificOutput.permissionDecision).toBe("allow");
+});
+
+test("!new <path> creates the directory, registers the project, and opens CC there (channel surface)", async () => {
+  const { gw, tmuxCalls, slack } = harness({ tmuxHasSession: false });
+  const path = join(mkdtempSync(join(tmpdir(), "gw-newproj-")), "brandnew");
+  expect(existsSync(path)).toBe(false);
+  await gw.handleInbound(inbound(`!new ${path}`));
+  expect(existsSync(path)).toBe(true);                                   // dir created
+  expect(tmuxCalls.some((c) => c[0] === "new-session" && c.includes("brandnew"))).toBe(true); // CC opened in room "brandnew"
+  expect(slack.posts.at(-1)!.text).toContain("🆕");
+  expect(slack.posts.at(-1)!.text).toContain("brandnew");
+});
+
+test("!new <path> from the DM creates the project and binds THIS thread to it", async () => {
+  const { gw, tmuxCalls, slack, getState } = harness();
+  const path = join(mkdtempSync(join(tmpdir(), "gw-dmnew-")), "dmproj");
+  await gw.handleAssistantInbound(dm(`!new ${path}`));
+  expect(existsSync(path)).toBe(true);
+  expect(tmuxCalls.some((c) => c[0] === "new-session" && c.includes("dmproj"))).toBe(true);
+  expect(JSON.parse(getState()!).dmThreads["D1:T1"].room).toBe("dmproj"); // thread now drives it
+  expect(slack.threadPosts.at(-1)!.text).toContain("🆕");
+  expect(slack.titles.some((t) => t.title === "dmproj")).toBe(true);
+});
+
+test("!new (no path) starts a fresh session: kills the pane and forgets the resumable session", async () => {
+  const { gw, tmuxCalls, slack, getState } = harness({ tmuxHasSession: true, lastSession: { proj: "s1" } });
+  await gw.handleInbound(inbound("!new"));
+  expect(tmuxCalls.some((c) => c[0] === "kill-session")).toBe(true);     // pane killed
+  expect(JSON.parse(getState()!).lastSession.proj).toBeUndefined();      // auto-continue target dropped → next msg spawns fresh
+  expect(slack.posts.at(-1)!.text).toContain("fresh session");
+});
+
+test("!new <relative> is rejected with a hint (needs an absolute or ~ path)", async () => {
+  const { gw, slack } = harness();
+  await gw.handleInbound(inbound("!new somewhere"));
+  expect(slack.posts.at(-1)!.text).toContain("absolute path");
 });
 
 test("typing indicator: the receipt reaction swaps 👀 → ⏳ while busy → ✅ when idle", async () => {

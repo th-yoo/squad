@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "no
 import { homedir } from "node:os";
 import type { Run } from "../pty.ts";
 import type { ChannelRoute, GatewayConfig } from "./types.ts";
-import { channelForCwd, parseGatewayConfig, routeForChannel } from "./config.ts";
+import { channelForCwd, deriveRoute, parseGatewayConfig, routeForChannel } from "./config.ts";
 import { readNew } from "./tail.ts";
 import { renderLine, summarizeToolUse } from "./render.ts";
 import { buildHookApp, type HookEvent } from "./hookServer.ts";
@@ -18,6 +18,7 @@ const HELP_TEXT = [
   "`!help` — this list",
   "`!auto` — toggle tool auto-approve (on = run tools without asking; off = 🔐 approve each)",
   "`!history` — list recent prompts; `!history <n>` re-sends one",
+  "`!new` — start a fresh session for this room; `!new <path>` — create a project at <path> + open CC there",
   "`!resume` — list past sessions (🟢 marks the live one); `!resume <n>` continues one",
   "`!status` — post the live session's id + label and a pane snapshot",
   "`!stop` (or `!esc`) — interrupt the current task (sends Esc)",
@@ -41,6 +42,8 @@ export interface GatewayDeps {
   approvalTimeoutMs: number; // how long a PreToolUse hook waits for a Slack y/n before defaulting to deny
   listSessions(workdir: string): Array<{ id: string; label: string }>; // past CC sessions, most-recent-first
   listSessionPrompts(workdir: string, sessionId: string): string[]; // one session's user prompts, in order
+  home?: string; // for expanding ~ in `!new <path>` (defaults to $HOME)
+  persistProject?(workdir: string): void; // append a `!new`-created project to the config file so it survives restart
 }
 
 export function createGateway(deps: GatewayDeps) {
@@ -283,6 +286,32 @@ export function createGateway(deps: GatewayDeps) {
     return next;
   }
 
+  // `!new <path>`: create the directory if missing, register it as a project at runtime (room +
+  // #cc-<room> channel), persist it to the config file so it survives a restart, and provision the
+  // channel. Idempotent — an already-configured path just returns its existing route. The caller
+  // then opens a fresh CC pane there. Returns the route, or an error string for a bad path.
+  async function createProject(pathArg: string): Promise<{ channel: string; route: ChannelRoute } | { error: string }> {
+    if (!/^[~/]/.test(pathArg)) return { error: `\`${pathArg}\` — use an absolute path or \`~/…\`` };
+    const home = deps.home ?? process.env.HOME ?? homedir();
+    const d = deriveRoute(pathArg, home);
+    if (!d) return { error: `couldn't derive a room name from \`${pathArg}\`` };
+    const existing = cfg.channels[d.channel];
+    if (existing) return { channel: d.channel, route: existing }; // already a project
+    try { mkdirSync(d.route.workdir, { recursive: true }); } catch (e) { return { error: `mkdir failed: ${String((e as Error).message)}` }; }
+    cfg.channels[d.channel] = d.route; // register for routing immediately (channelForCwd/routeForChannel see it)
+    try { deps.persistProject?.(d.route.workdir); } catch { /* config-file write is best-effort */ }
+    try { await slack.ensureChannel(d.channel); } catch { /* channel provisioning best-effort (DM surface works without it) */ }
+    return { channel: d.channel, route: d.route };
+  }
+
+  // `!new` (no path): abandon the room's current session and start clean — kill any live pane and
+  // drop its remembered session so the next message spawns a FRESH claude (no --resume auto-continue).
+  function freshSession(room: string): void {
+    if (sessionExists(run, room)) run(["kill-session", "-t", `=${room}`]);
+    delete state.lastSession[room];
+    save();
+  }
+
   // One in-flight handleInbound body per ROOM, chained rather than run concurrently (same
   // promise-chain-per-key pattern as `pumping` above): a second message arriving during the
   // first's spawn + waitForPrompt window (up to promptTimeoutMs, 15s in prod) would otherwise see
@@ -369,6 +398,18 @@ export function createGateway(deps: GatewayDeps) {
       await reply(`🔀 ${line.split("·")[0]!.trim()}`);
       return;
     }
+    if (c === "new") {
+      if (args[0]) { // `!new <path>` — create a project + open CC there
+        const res = await createProject(args[0]);
+        if ("error" in res) { await reply(`⚠️ ${res.error}`); return; }
+        if (!sessionExists(run, res.route.room)) spawnClaudeSession(run, res.route.room, res.route.workdir); // open CC fresh
+        await reply(`🆕 \`${res.route.workdir}\` → room \`${res.route.room}\` (#${res.channel}) — CC is starting; send a message`);
+        return;
+      }
+      freshSession(room); // `!new` — fresh session for THIS room
+      await reply(`🆕 fresh session for \`${room}\` — send a message to start it`);
+      return;
+    }
     // key commands (usage/unknown errors need no live session)
     let keys: string[] | null = null;
     let confirm = "";
@@ -406,12 +447,24 @@ export function createGateway(deps: GatewayDeps) {
   // Assistant DM surface: a message in the bot's DM thread. Resolves to a project (hybrid routing),
   // claims that room's destination for the thread, and reuses the same delivery + mirroring path — so
   // replies stream back into the thread with the real setStatus "thinking…" indicator.
-  function handleAssistantInbound(m: AssistantInbound): Promise<void> {
-    if (!(cfg.allowUsers.includes("*") || cfg.allowUsers.includes(m.user))) return Promise.resolve();
+  async function handleAssistantInbound(m: AssistantInbound): Promise<void> {
+    if (!(cfg.allowUsers.includes("*") || cfg.allowUsers.includes(m.user))) return;
     const dest: Dest = { kind: "dm", imChannel: m.imChannel, threadTs: m.threadTs };
     const reply = (t: string) => sinkPost(dest, t);
     const threadKey = `${m.imChannel}:${m.threadTs}`;
     const text = m.text.trim();
+    // `!new <path>` creates a project + opens CC there, then points THIS thread at it. DM-only binding.
+    const newArg = /^!new\b/i.test(text) ? text.slice(1).trim().split(/\s+/)[1] : undefined;
+    if (newArg) {
+      const res = await createProject(newArg);
+      if ("error" in res) { await reply(`⚠️ ${res.error}`); return; }
+      state.dmThreads[threadKey] = { imChannel: m.imChannel, threadTs: m.threadTs, room: res.route.room }; save();
+      roomDest.set(res.route.room, dest);
+      if (!sessionExists(run, res.route.room)) spawnClaudeSession(run, res.route.room, res.route.workdir);
+      void slack.setAssistantTitle(m.imChannel, m.threadTs, res.route.room).catch(() => {});
+      await reply(`🆕 \`${res.route.workdir}\` → room \`${res.route.room}\` — this thread now drives it; send a message`);
+      return;
+    }
     // `!use <room>` sets this thread's current project (the hybrid-routing fallback). DM-only.
     if (/^!use\b/i.test(text)) {
       const want = text.slice(1).trim().split(/\s+/)[1]?.toLowerCase();
@@ -497,6 +550,15 @@ export async function gatewayMain(): Promise<void> {
     approvalTimeoutMs: 240_000, // 4 min to answer a tool-approval in Slack before it auto-denies
     listSessions: (workdir) => listSessionsFs(process.env.HOME ?? homedir(), workdir),
     listSessionPrompts: (workdir, sid) => sessionPromptsFs(process.env.HOME ?? homedir(), workdir, sid),
+    home: process.env.HOME ?? homedir(),
+    persistProject: (workdir) => {
+      // Append a `!new`-created workdir to the config's projects list so it's re-derived on restart.
+      try {
+        const j: any = existsSync(cfgPath) ? JSON.parse(readFileSync(cfgPath, "utf8")) : {};
+        const projects: string[] = Array.isArray(j.projects) ? j.projects : [];
+        if (!projects.includes(workdir)) { projects.push(workdir); j.projects = projects; writeFileSync(cfgPath, JSON.stringify(j, null, 2)); }
+      } catch (e) { console.error(`slack-gateway: could not persist project ${workdir}: ${String((e as Error).message)}`); }
+    },
   });
   Bun.serve({ hostname: "127.0.0.1", port: cfg.port, fetch: gw.hookApp, idleTimeout: 0 });
   await gw.start();
