@@ -6,8 +6,9 @@ export interface SlackPort {
   start(): Promise<void>;
   post(channelName: string, text: string): Promise<string>;
   update(channelName: string, ts: string, text: string): Promise<void>;
-  deleteMessage(channelName: string, ts: string): Promise<void>; // remove a message (e.g. the working indicator)
+  deleteMessage(channelName: string, ts: string): Promise<void>; // remove a message the gateway posted
   react(channelName: string, ts: string, emoji: string): Promise<void>; // add an emoji reaction to a message
+  unreact(channelName: string, ts: string, emoji: string): Promise<void>; // remove a reaction (for the ⏳→✅ swap)
   onMessage(cb: (m: InboundMsg) => void): void;
   ensureChannel(name: string): Promise<string>; // create-if-missing + self-join; returns channel id
 }
@@ -122,6 +123,10 @@ export function makeBoltSlack(botToken: string, appToken: string): SlackPort {
     async react(channelName, ts, emoji) {
       try { await app.client.reactions.add({ channel: idOf(channelName), timestamp: ts, name: emoji }); }
       catch (e: any) { if (e?.data?.error !== "already_reacted") throw e; } // idempotent
+    },
+    async unreact(channelName, ts, emoji) {
+      try { await app.client.reactions.remove({ channel: idOf(channelName), timestamp: ts, name: emoji }); }
+      catch (e: any) { if (e?.data?.error !== "no_reaction") throw e; } // idempotent — already gone is fine
     },
     onMessage(cb) { cbs.push(cb); },
   };

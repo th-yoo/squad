@@ -12,7 +12,8 @@ function fakeSlack() {
   const posts: Array<{ channel: string; text: string }> = [];
   const updates: Array<{ channel: string; ts: string; text: string }> = [];
   const deletes: string[] = [];
-  const reactions: Array<{ ts: string; emoji: string }> = [];
+  const reactions: Array<{ ts: string; emoji: string }> = []; // add-log
+  const unreactions: Array<{ ts: string; emoji: string }> = []; // remove-log
   let n = 0;
   const port: SlackPort = {
     async start() {},
@@ -20,10 +21,11 @@ function fakeSlack() {
     async update(channel, ts, text) { updates.push({ channel, ts, text }); },
     async deleteMessage(_channel, ts) { deletes.push(ts); },
     async react(_channel, ts, emoji) { reactions.push({ ts, emoji }); },
+    async unreact(_channel, ts, emoji) { unreactions.push({ ts, emoji }); },
     onMessage() {},
     async ensureChannel(name) { return `C-${name}`; },
   };
-  return { port, posts, updates, deletes, reactions };
+  return { port, posts, updates, deletes, reactions, unreactions };
 }
 
 function harness(opts: { tmuxHasSession?: boolean; promptAfterPolls?: number; busyPolls?: number; approvalTimeoutMs?: number; sessions?: Array<{ id: string; label: string }>; lastSession?: Record<string, string>; prompts?: string[] } = {}) {
@@ -159,16 +161,51 @@ test("SessionStart with unmapped cwd is ignored", async () => {
   expect(slack.posts).toEqual([]);
 });
 
-test("working indicator: posts ⚙️ while claude is busy, deletes it when idle", async () => {
-  const { gw, hook, transcript, slack } = harness({ tmuxHasSession: true, busyPolls: 1 });
-  await hook({ hook_event_name: "SessionStart", session_id: "s1", transcript_path: transcript, cwd: "/w/proj" });
-  await gw.pumpAll(); // pane busy → post "⚙️ working…"
-  expect(slack.posts.some((p) => p.text.includes("⚙️") && p.text.includes("working"))).toBe(true);
-  const workingTs = slack.posts.at(-1)!;
-  await gw.pumpAll(); // pane idle → delete it
-  expect(slack.deletes.length).toBe(1);
-  await gw.pumpAll(); // still idle → no duplicate post/delete
-  expect(slack.deletes.length).toBe(1);
+test("typing indicator: the receipt reaction swaps 👀 → ⏳ while busy → ✅ when idle", async () => {
+  // A bespoke run whose pane busy-state we toggle by hand, so we control the busy→idle edge the
+  // poll-driven indicator keys off (the harness's busyPolls counter can't model idle→busy→idle).
+  let busy = false;
+  let boxText = ""; // models the input box like the main harness (C-u clears, `-l -- text` fills, Enter submits)
+  const slack = fakeSlack();
+  const run: Run = (a) => {
+    if (a[0] === "has-session") return { stdout: "", exitCode: 0 };
+    if (a[0] === "list-panes") return { stdout: "%1\n", exitCode: 0 };
+    if (a[0] === "send-keys") {
+      const rest = a.slice(1);
+      if (rest.includes("C-u")) boxText = "";
+      else if (rest.includes("--")) boxText = rest[rest.indexOf("--") + 1] ?? "";
+      else if (rest.includes("Enter")) boxText = "";
+      return { stdout: "", exitCode: 0 };
+    }
+    if (a[0] === "capture-pane") return { stdout: busy ? `work\n❯ ${boxText}\n  esc to interrupt\n` : `welcome\n❯ ${boxText}\n`, exitCode: 0 };
+    return { stdout: "", exitCode: 0 };
+  };
+  const cfg = parseGatewayConfig(JSON.stringify({ allowUsers: ["U1"], channels: { "cc-proj": { room: "proj", workdir: "/w/proj" } } }), "/Users/u");
+  const dir = mkdtempSync(join(tmpdir(), "gw-tind-"));
+  const transcript = join(dir, "t.jsonl");
+  writeFileSync(transcript, "");
+  let stateRaw: string | null = null;
+  const gw = createGateway({
+    cfg, slack: slack.port, run, loadStateRaw: () => stateRaw, saveStateRaw: (r) => { stateRaw = r; },
+    sleep: async () => {}, pollMs: 1000, promptTimeoutMs: 1000, approvalTimeoutMs: 5000, listSessions: () => [], listSessionPrompts: () => [],
+  });
+  const hook = (body: unknown) => gw.hookApp(new Request("http://x/hook", { method: "POST", body: JSON.stringify(body) }));
+
+  await gw.handleInbound({ channelName: "cc-proj", user: "U1", text: "hello", ts: "777.7" }); // 👀 receipt
+  expect(slack.reactions.some((r) => r.ts === "777.7" && r.emoji === "eyes")).toBe(true);
+  await hook({ hook_event_name: "SessionStart", session_id: "s1", transcript_path: transcript, cwd: "/w/proj" }); // bind s1 → cc-proj
+
+  busy = true; await gw.pumpAll(); // busy observed → 👀 swaps to ⏳
+  expect(slack.unreactions).toContainEqual({ ts: "777.7", emoji: "eyes" });
+  expect(slack.reactions.some((r) => r.ts === "777.7" && r.emoji === "hourglass_flowing_sand")).toBe(true);
+
+  busy = false; await gw.pumpAll(); // idle → ⏳ swaps to ✅ (terminal)
+  expect(slack.unreactions).toContainEqual({ ts: "777.7", emoji: "hourglass_flowing_sand" });
+  expect(slack.reactions.some((r) => r.ts === "777.7" && r.emoji === "white_check_mark")).toBe(true);
+
+  const reactCount = slack.reactions.length;
+  await gw.pumpAll(); // turn done → no further reactions
+  expect(slack.reactions.length).toBe(reactCount);
 });
 
 test("Notification posts 🔔 + pane snapshot", async () => {
@@ -249,7 +286,7 @@ test("!mode cycles and reports the resulting mode from the pane footer", async (
   const posts: Array<{ channel: string; text: string }> = [];
   const slackPort: SlackPort = {
     async start() {}, async post(c, t) { posts.push({ channel: c, text: t }); return "1"; },
-    async update() {}, async deleteMessage() {}, async react() {}, onMessage() {}, async ensureChannel(n) { return `C-${n}`; },
+    async update() {}, async deleteMessage() {}, async react() {}, async unreact() {}, onMessage() {}, async ensureChannel(n) { return `C-${n}`; },
   };
   const run: Run = (a) => {
     if (a[0] === "has-session") return { stdout: "", exitCode: sess ? 0 : 1 };

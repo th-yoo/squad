@@ -65,8 +65,10 @@ directly, and mirrors via the transcript.
   demand: session = room name, in the mapped workdir). claude answers in plain text, mirrored to
   Slack. `tmux attach -t <room>` to watch or take over.
 - Assistant prose is mirrored in full; tool calls appear as one updating `⚡` message per turn.
-- While claude is generating, a `⚙️ claude is working…` status message is shown and removed when it
-  finishes (Slack has no native bot "typing…" indicator in channels, so this stands in for it).
+- Your message gets a reaction that tracks the turn — 👀 received → ⏳ working → ✅ done (❌ on
+  failure). Slack has no native bot "typing…" indicator in channels, so this evolving reaction stands
+  in for it while keeping the channel free of status messages. (A turn too fast to catch mid-flight
+  stays at 👀.)
 - When claude wants to run a mutating tool, a `🔐` prompt appears — reply `y` to allow or `n` to deny
   (auto-denies after 240s). Bare `y`/`n` in a channel with a pending approval answers it; anything
   else is treated as a new prompt. Send `!auto on` to skip these and let tools run freely (and

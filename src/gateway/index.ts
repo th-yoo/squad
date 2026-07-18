@@ -111,18 +111,32 @@ export function createGateway(deps: GatewayDeps) {
     }
   }
 
-  // A live "⚙️ claude is working…" status posted while claude is mid-generation and deleted when it
-  // goes idle — the closest thing to a typing indicator (Slack has no native bot-typing in channels).
-  const workingMsg = new Map<string, string>(); // sessionId → status message ts
+  // Typing indicator: a single evolving reaction on the message that triggered the turn, rather than
+  // a posted status message — so the channel stays clean (Slack has no native bot-typing in
+  // channels). Lifecycle: 👀 received → ⏳ working → ✅ done (❌ on failure). Keyed by channel — one
+  // active turn per room. Only Slack-originated messages (those with a ts) are decorated.
+  const turnReaction = new Map<string, { ts: string; emoji: string }>(); // channel → current reaction
+  async function swapReaction(channel: string, ts: string, emoji: string, terminal: boolean): Promise<void> {
+    const cur = turnReaction.get(channel);
+    if (cur?.ts === ts && cur.emoji === emoji) return; // already showing it — idempotent across polls
+    if (cur?.ts === ts) await slack.unreact(channel, ts, cur.emoji).catch(() => {}); // drop the old emoji
+    if (terminal) turnReaction.delete(channel); else turnReaction.set(channel, { ts, emoji });
+    await slack.react(channel, ts, emoji).catch(() => {});
+  }
+
+  // Poll-driven, mirroring the busy→idle edge: once busy is observed the reaction advances to ⏳,
+  // and when the pane returns to idle it settles on ✅. A turn too fast to catch a busy poll simply
+  // stays at 👀 (same limitation the old posted status had — it only appeared once busy was seen).
   async function updateWorking(sessionId: string): Promise<void> {
     const b = state.bindings[sessionId];
     if (!b) return;
+    const turn = turnReaction.get(b.channel);
+    if (!turn) return; // nothing to decorate (no Slack-originated message drives this turn)
     const room = routeForChannel(cfg, b.channel)?.room;
     if (!room) return;
     const busy = isBusy(capturePane(run, room));
-    const cur = workingMsg.get(sessionId);
-    if (busy && !cur) workingMsg.set(sessionId, await slack.post(b.channel, "⚙️ claude is working…"));
-    else if (!busy && cur) { workingMsg.delete(sessionId); await slack.deleteMessage(b.channel, cur); }
+    if (busy && turn.emoji === "eyes") await swapReaction(b.channel, turn.ts, "hourglass_flowing_sand", false);
+    else if (!busy && turn.emoji === "hourglass_flowing_sand") await swapReaction(b.channel, turn.ts, "white_check_mark", true);
   }
 
   // Awaited by buildHookApp — deterministic ordering (a Stop's pump completes before the hook
@@ -208,7 +222,7 @@ export function createGateway(deps: GatewayDeps) {
       if (!(await injectPrompt(run, route.room, m.text, deps.sleep)))
         throw new Error(`could not submit message to ${route.room}`);
     } catch (err) {
-      if (m.ts) void slack.react(m.channelName, m.ts, "x").catch(() => {}); // ❌ on the failed message
+      if (m.ts) void swapReaction(m.channelName, m.ts, "x", true).catch(() => {}); // 👀/⏳ → ❌ on the failed message
       // the fallback post can itself fail (bot not in channel, Slack outage) — nothing left to tell
       try { await slack.post(m.channelName, `⚠️ delivery failed: ${String((err as Error).message)}`); } catch { /* swallowed */ }
     }
@@ -333,7 +347,7 @@ export function createGateway(deps: GatewayDeps) {
       if (/^(n|no|deny|reject|3)$/.test(t)) { pending("deny"); return Promise.resolve(); }
       // anything else → fall through and treat it as a normal new prompt
     }
-    if (m.ts) void slack.react(m.channelName, m.ts, "eyes").catch(() => {}); // 👀 acknowledge receipt
+    if (m.ts) void swapReaction(m.channelName, m.ts, "eyes", false).catch(() => {}); // 👀 acknowledge receipt
     return enqueueDelivery(route, m);
   }
 
