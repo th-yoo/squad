@@ -1651,7 +1651,8 @@ are bridged — every other CC session is ignored.
 SLACK_BOT_TOKEN=xoxb-… SLACK_APP_TOKEN=xapp-… squad gateway serve
 ```
 The squad bus auto-starts on first use as usual; the gateway is a separate process by design
-(restarting it never drops the bus).
+(restarting it never drops the bus). The bus address is auto-discovered (`~/.squad/server.port`);
+the config's `squadUrl` is only a fallback for when that discovery fails.
 
 ## Use
 
