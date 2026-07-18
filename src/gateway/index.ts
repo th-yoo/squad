@@ -172,8 +172,9 @@ export function createGateway(deps: GatewayDeps) {
         const resumable = last && deps.listSessions(route.workdir).some((s) => s.id === last);
         spawnClaudeSession(run, route.room, route.workdir, resumable ? ["--resume", last!] : []);
       }
-      // Always wait for the idle input box before injecting: for a fresh spawn this clears trust +
-      // startup; for an adopted session it avoids typing into a mid-generation turn.
+      // Wait for claude to be idle at its input box before injecting: for a fresh spawn this rides out
+      // startup (incl. MCP-server loading) and any trust dialog; for an adopted session it avoids
+      // typing into a mid-generation turn.
       if (!(await waitForPrompt(run, route.room, deps.promptTimeoutMs, deps.sleep)))
         throw new Error(`claude in ${route.room} not ready`);
       // Direct, clean injection — no squad framing, so claude answers in plain text (mirrored via the
@@ -311,7 +312,7 @@ export async function gatewayMain(): Promise<void> {
     saveStateRaw: (raw) => writeFileSync(statePath, raw),
     sleep: (ms) => new Promise((r) => setTimeout(r, ms)),
     pollMs: 1000,
-    promptTimeoutMs: 15_000,
+    promptTimeoutMs: 90_000, // a fresh claude can render nothing for 15-30s+ while it loads MCP servers
     approvalTimeoutMs: 240_000, // 4 min to answer a tool-approval in Slack before it auto-denies
     listSessions: (workdir) => listSessionsFs(process.env.HOME ?? homedir(), workdir),
   });

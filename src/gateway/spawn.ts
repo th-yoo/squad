@@ -55,9 +55,9 @@ export async function injectPrompt(
   run: Run, session: string, text: string, sleep: (ms: number) => Promise<void>,
 ): Promise<boolean> {
   const marker = text.slice(0, 24);
-  // A just-spawned claude shows its empty ❯ box a beat before it actually accepts keystrokes (it's
-  // still painting the startup screen); typing into that window is silently dropped. Settle first,
-  // then retry generously — C-u clears the box before each attempt so a retry can never duplicate.
+  // A just-spawned claude shows its input box a beat before it accepts keystrokes; typing into that
+  // window is dropped. Settle, then retry — C-u clears the box (incl. any prompt suggestion) before
+  // each attempt so a retry can never duplicate.
   await sleep(600);
   let typed = false;
   for (let i = 0; i < 12; i++) {
@@ -81,16 +81,19 @@ export async function injectPrompt(
 
 // The READY input box is a line that is just the prompt char and whitespace (claude renders `❯ `).
 // This deliberately does NOT match the trust dialog's `❯ 1. Yes, I trust this folder` (text after ❯).
-const READY_BOX = /^\s*❯\s*$/m;
 // First-run gate for an untrusted directory; default-highlighted option is "Yes, I trust this folder".
 const TRUST_DIALOG = /trust this folder|Yes, I trust/i;
 // claude is generating when this shows — the input box is still drawn (you can queue-type into it),
 // so an empty box alone does NOT mean "ready to submit". (Calibrated like squad's pty.ts busy-gate.)
 export const BUSY_MARKER = /esc to interrupt|Synthesizing…|Compacting|Cancelling/i;
 
-/** Idle = the empty input box is showing AND claude is not mid-generation. */
+/**
+ * Ready to inject = an input box is present (empty OR holding stale text — injectPrompt clears it
+ * with C-u first, so it must NOT require an empty box or a leftover message deadlocks every future
+ * send), claude is not mid-generation, and it's not sitting on the trust dialog.
+ */
 export function isIdlePrompt(screen: string): boolean {
-  return READY_BOX.test(screen) && !BUSY_MARKER.test(screen);
+  return activeBox(screen) !== "" && !BUSY_MARKER.test(screen) && !TRUST_DIALOG.test(screen);
 }
 
 /**
