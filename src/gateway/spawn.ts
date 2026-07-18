@@ -55,17 +55,21 @@ export async function injectPrompt(
   run: Run, session: string, text: string, sleep: (ms: number) => Promise<void>,
 ): Promise<boolean> {
   const marker = text.slice(0, 24);
+  // A just-spawned claude shows its empty ❯ box a beat before it actually accepts keystrokes (it's
+  // still painting the startup screen); typing into that window is silently dropped. Settle first,
+  // then retry generously — C-u clears the box before each attempt so a retry can never duplicate.
+  await sleep(600);
   let typed = false;
-  for (let i = 0; i < 6; i++) {
+  for (let i = 0; i < 12; i++) {
     run(["send-keys", "-t", session, "C-u"]);
     await sleep(150);
     run(["send-keys", "-t", session, "-l", "--", text]);
-    await sleep(350);
+    await sleep(400);
     const box = activeBox(capturePane(run, session));
     if (box.includes(marker) && box.split(marker).length === 2) { typed = true; break; } // exactly one copy present
   }
   if (!typed) return false;
-  for (let i = 0; i < 6; i++) {
+  for (let i = 0; i < 8; i++) {
     run(["send-keys", "-t", session, "Enter"]);
     await sleep(400);
     if (!activeBox(capturePane(run, session)).includes(marker)) return true; // box no longer holds it → submitted
