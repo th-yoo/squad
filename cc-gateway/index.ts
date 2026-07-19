@@ -1,39 +1,65 @@
-// Task 1 feasibility-gate STUB — proves the trusted-tier imports load + inbound_claim claims.
-// Replaced by the real merged entry in Task 7.
+// Merged single-plugin entry: registers the acp-tmux backend (service) AND the !-command hook.
 import { registerAcpRuntimeBackend, unregisterAcpRuntimeBackend } from "openclaw/plugin-sdk/acp-runtime-backend";
 import { getAcpSessionManager } from "openclaw/plugin-sdk/acp-runtime";
+import { homedir } from "node:os";
+import { readdirSync, statSync } from "node:fs";
+import { tmuxRun, capturePane } from "./src/spawn.ts";
+import { encodeWorkdir } from "./src/sessions.ts";
+import { tmuxSessionName } from "./src/session-state.ts";
+import { buildRuntime } from "./src/runtime.ts";
+import { parseCommand, routeCommand } from "./src/commands.ts";
 
 const BACKEND_ID = "acp-tmux";
+
+// Resolve the newest transcript for a spawned session's cwd (Claude Code writes
+// ~/.claude/projects/<enc>/<uuid>.jsonl). Returns a "…/pending.jsonl" sentinel until one exists.
+const findTranscript = (home: string) => (workdir: string): string => {
+  const dir = `${home}/.claude/projects/${encodeWorkdir(workdir)}`;
+  try {
+    const f = readdirSync(dir).filter((n) => n.endsWith(".jsonl"))
+      .map((n) => ({ n, m: statSync(`${dir}/${n}`).mtimeMs })).sort((a, b) => b.m - a.m)[0];
+    return f ? `${dir}/${f.n}` : `${dir}/pending.jsonl`;
+  } catch { return `${dir}/pending.jsonl`; }
+};
 
 export default {
   id: "cc-gateway", name: "CC Gateway",
   register(api: any) {
+    const home = process.env.HOME ?? homedir();
+    const cfg = api.config; // OpenClawConfig — the REQUIRED first arg of every AcpSessionManager method
+                            // (the manager does NOT store/expose cfg; `manager.cfg` does not exist).
     api.registerService({
       id: "cc-gateway-runtime",
       async start(ctx: any) {
-        void getAcpSessionManager(); // GATE: trusted-tier import resolves at runtime
-        registerAcpRuntimeBackend({
-          id: BACKEND_ID,
-          runtime: {
-            async ensureSession(input: any) {
-              return { sessionKey: input.sessionKey, backend: BACKEND_ID, runtimeSessionName: "stub", cwd: input.cwd };
-            },
-            async *runTurn(input: any) {
-              yield { type: "text_delta", text: `echo: ${input.text}`, stream: "output", tag: "agent_message_chunk" };
-              yield { type: "done", stopReason: "end_turn" };
-            },
-            async cancel() {},
-            async close() {},
-          },
+        const stateDir = ctx?.stateDir ?? process.env.OPENCLAW_STATE_DIR ?? `${home}/.openclaw-ccacp`;
+        const runtime = buildRuntime({
+          run: tmuxRun, home, stateDir,
+          sleep: (ms) => new Promise((r) => setTimeout(r, ms)), promptTimeoutMs: 90_000,
+          findTranscript: findTranscript(home),
         });
+        void getAcpSessionManager();
+        registerAcpRuntimeBackend({ id: BACKEND_ID, runtime });
         ctx?.logger?.info?.("cc-gateway backend live");
       },
       async stop() { unregisterAcpRuntimeBackend(BACKEND_ID); },
     });
     api.on("inbound_claim", async (event: any) => {
-      const text = String(event.content ?? "").trim();
-      if (text === "!ping") return { handled: true, reply: { text: "pong (cc-gateway live)" } };
-      return; // not ours
+      const parsed = parseCommand(String(event.content ?? "")); if (!parsed) return;
+      const sessionKey: string | undefined = event.sessionKey; // OPTIONAL on the event
+      if (!sessionKey) return { handled: true, reply: { text: "no active session here yet — send a message first" } };
+      const manager: any = getAcpSessionManager(); const sess = tmuxSessionName(sessionKey);
+      const m = {
+        cancelSession: (a: any) => manager.cancelSession({ cfg, ...a }),
+        setSessionRuntimeMode: (a: any) => manager.setSessionRuntimeMode({ cfg, ...a }),
+        initializeSession: (a: any) => manager.initializeSession({ cfg, agent: "claude", mode: "persistent", ...a }),
+        closeSession: (a: any) => manager.closeSession({ cfg, ...a }),
+      };
+      const pane = {
+        snapshot: () => capturePane(tmuxRun, sess).split("\n").slice(-30).join("\n").slice(-3000),
+        keys: (ks: string[]) => { tmuxRun(["send-keys", "-t", sess, ...ks]); },
+      };
+      const outcome = await routeCommand(parsed, { sessionKey, manager: m, pane });
+      return { handled: true, reply: { text: outcome.reply } };
     });
   },
 };

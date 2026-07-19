@@ -1,9 +1,11 @@
 import type { Run } from "./run.ts";
+import { spawnSync } from "node:child_process";
 
-/** Production tmux runner (default-socket tmux; spawned sessions live where the user attaches). */
+/** Production tmux runner. Uses node:child_process (the OpenClaw gateway host is Node, where
+ *  `Bun.spawnSync` is undefined; node:child_process also works under Bun, so tests are unaffected). */
 export const tmuxRun: Run = (args) => {
-  const p = Bun.spawnSync(["tmux", ...args]);
-  return { stdout: p.stdout?.toString() ?? "", exitCode: p.exitCode };
+  const p = spawnSync("tmux", args, { encoding: "utf8" });
+  return { stdout: p.stdout ?? "", exitCode: p.status ?? 1 };
 };
 
 export function sessionExists(run: Run, session: string): boolean {
