@@ -5,11 +5,12 @@ export interface ManagerLike {
   closeSession(a: { sessionKey: string; discardPersistentState?: boolean; reason?: string }): Promise<void>;
 }
 export interface PaneOps { snapshot(): string; keys(ks: string[]): void; }
-export interface CmdCtx { sessionKey: string; manager: ManagerLike; pane: PaneOps; }
+export interface SessionInfo { id: string; mtime: number; hint: string; }
+export interface CmdCtx { sessionKey: string; manager: ManagerLike; pane: PaneOps; listSessions?: () => SessionInfo[]; }
 export interface CmdOutcome { reply: string; }
 
 const HELP = ["*acp-tmux commands*", "`!help` — this list", "`!auto on|off` — tool auto-approve (ACP mode)",
-  "`!stop` — interrupt the current turn", "`!new` — start a fresh session", "`!resume <id>` — resume a session",
+  "`!stop` — interrupt the current turn", "`!new` — start a fresh session", "`!resume [id]` — list sessions / resume one",
   "`!status` — pane snapshot", "`!keys <k>…` — raw tmux keys", "`!mode` — cycle permission mode (Shift+Tab)"].join("\n");
 
 export function parseCommand(text: string): { cmd: string; args: string[] } | null {
@@ -31,7 +32,13 @@ export async function routeCommand(p: { cmd: string; args: string[] }, c: CmdCtx
     }
     case "new": await manager.closeSession({ sessionKey, discardPersistentState: true, reason: "new" }); await manager.initializeSession({ sessionKey }); return { reply: "🆕 fresh session" };
     case "resume": {
-      if (!p.args[0]) return { reply: "usage: `!resume <sessionId>`" };
+      if (!p.args[0]) {
+        const ss = c.listSessions?.() ?? [];
+        if (!ss.length) return { reply: "no sessions found — usage: `!resume <sessionId>`" };
+        // en-CA renders "2026-07-19, 16:21:33" — keep through minutes (17 chars).
+        const fmt = (ms: number) => new Date(ms).toLocaleString("en-CA", { timeZone: "Asia/Seoul", hour12: false }).slice(0, 17);
+        return { reply: ["*sessions* (newest first) — `!resume <id>`", ...ss.map((s) => `\`${s.id}\` · ${fmt(s.mtime)}${s.hint ? ` · ${s.hint}` : ""}`)].join("\n") };
+      }
       // Close first: ensureSession only spawns when no pane exists, so resumeSessionId is
       // silently ignored unless the live pane is recycled.
       await manager.closeSession({ sessionKey, discardPersistentState: true, reason: "resume" });

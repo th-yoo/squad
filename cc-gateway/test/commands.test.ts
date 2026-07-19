@@ -45,6 +45,30 @@ test("!new discards state then re-initializes fresh", async () => {
   expect(calls).toEqual(["close:discard", "init:fresh"]);
 });
 
+test("bare !resume lists sessions (newest first) with id + hint", async () => {
+  const { c } = ctx();
+  const withList = { ...c, listSessions: () => [
+    { id: "aaa-111", mtime: Date.UTC(2026, 6, 19, 5, 0), hint: "fix the gateway" },
+    { id: "bbb-222", mtime: Date.UTC(2026, 6, 19, 4, 0), hint: "" },
+  ] };
+  const r = await routeCommand({ cmd: "resume", args: [] }, withList);
+  expect(r.reply).toContain("`aaa-111`");
+  expect(r.reply).toContain("fix the gateway");
+  expect(r.reply).toContain("`bbb-222`");
+});
+
+test("bare !resume without a session lister falls back to usage", async () => {
+  const { c } = ctx();
+  const r = await routeCommand({ cmd: "resume", args: [] }, c);
+  expect(r.reply).toContain("usage");
+});
+
+test("!resume <id> recycles the pane then resumes that session", async () => {
+  const { calls, c } = ctx();
+  await routeCommand({ cmd: "resume", args: ["xyz-9"] }, c);
+  expect(calls).toEqual(["close:discard", "init:xyz-9"]);
+});
+
 test("!status returns the pane snapshot", async () => {
   const { c } = ctx();
   const r = await routeCommand({ cmd: "status", args: [] }, c);

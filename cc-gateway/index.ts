@@ -2,7 +2,7 @@
 import { registerAcpRuntimeBackend, unregisterAcpRuntimeBackend, tryDispatchAcpReplyHook } from "openclaw/plugin-sdk/acp-runtime-backend";
 import { getAcpSessionManager } from "openclaw/plugin-sdk/acp-runtime";
 import { homedir } from "node:os";
-import { readdirSync, statSync } from "node:fs";
+import { readdirSync, statSync, openSync, readSync, closeSync } from "node:fs";
 import { tmuxRun, capturePane } from "./src/spawn.ts";
 import { encodeWorkdir } from "./src/sessions.ts";
 import { tmuxSessionName } from "./src/session-state.ts";
@@ -13,6 +13,27 @@ const BACKEND_ID = "acp-tmux";
 
 // Resolve the newest transcript for a spawned session's cwd (Claude Code writes
 // ~/.claude/projects/<enc>/<uuid>.jsonl). Returns a "…/pending.jsonl" sentinel until one exists.
+// One-line hint for a transcript: its summary line if present, else the first user message.
+// Reads only the head of the file — transcripts grow to megabytes.
+const sessionHint = (path: string): string => {
+  try {
+    const fd = openSync(path, "r"); const buf = Buffer.alloc(32768);
+    const n = readSync(fd, buf, 0, buf.length, 0); closeSync(fd);
+    for (const line of buf.toString("utf8", 0, n).split("\n")) {
+      try {
+        const o = JSON.parse(line);
+        if (o.type === "summary" && typeof o.summary === "string") return o.summary.replace(/\s+/g, " ").slice(0, 60);
+        if (o.type === "user") {
+          const cnt = o.message?.content;
+          const t = typeof cnt === "string" ? cnt : Array.isArray(cnt) ? (cnt.find((b: any) => b.type === "text")?.text ?? "") : "";
+          if (t) return t.replace(/\s+/g, " ").slice(0, 60);
+        }
+      } catch {}
+    }
+  } catch {}
+  return "";
+};
+
 const findTranscript = (home: string) => (workdir: string): string => {
   const dir = `${home}/.claude/projects/${encodeWorkdir(workdir)}`;
   try {
@@ -72,7 +93,15 @@ export default {
         snapshot: () => capturePane(tmuxRun, sess).split("\n").slice(-30).join("\n").slice(-3000),
         keys: (ks: string[]) => { tmuxRun(["send-keys", "-t", sess, ...ks]); },
       };
-      const outcome = await routeCommand(parsed, { sessionKey, manager: m, pane });
+      const listSessions = () => {
+        const dir = `${home}/.claude/projects/${encodeWorkdir(agentCwd ?? home)}`;
+        try {
+          return readdirSync(dir).filter((n) => n.endsWith(".jsonl"))
+            .map((n) => ({ id: n.slice(0, -6), mtime: statSync(`${dir}/${n}`).mtimeMs, hint: sessionHint(`${dir}/${n}`) }))
+            .sort((a, b) => b.mtime - a.mtime).slice(0, 5);
+        } catch { return []; }
+      };
+      const outcome = await routeCommand(parsed, { sessionKey, manager: m, pane, listSessions });
       return { handled: true, text: outcome.reply };
     });
   },
