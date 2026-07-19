@@ -12,6 +12,7 @@ export interface StatusInfo {
   sessionId: string; name: string; status: string;
   model: string;                                  // "" until the session's first reply
   paneMode: string;                               // Shift+Tab permission mode; "" when unreadable
+  tmuxSession: string;                            // live pane's tmux session name
   contextTokens: number | null;                   // null until the session's first reply
   contextWindow: number;
   auto: boolean;
@@ -100,6 +101,7 @@ export async function routeCommand(p: { cmd: string; args: string[] }, c: CmdCtx
         context,
         ...(s.paneMode ? [`mode: ${s.paneMode} (\`!mode\` cycles)`] : []),
         `auto-approve: ${s.auto ? "ON" : "OFF"}`,
+        ...(s.tmuxSession ? [`tmux: \`tmux attach -t ${s.tmuxSession}\``] : []),
       ].join("\n") };
     }
     case "screen": return { reply: "🖥 pane:\n```\n" + pane.snapshot() + "\n```" };

@@ -206,6 +206,7 @@ export default {
             sessionId: j.sessionId, name: String(j.name ?? ""), status: String(j.status ?? ""),
             model: meta.model,
             paneMode: paneMode(capturePane(tmuxRun, sess)),
+            tmuxSession: sess,
             contextTokens: meta.tokens,
             contextWindow: await contextWindowFor(meta.model, home),
             auto: readMode(stateDir, sessionKey) === "auto",

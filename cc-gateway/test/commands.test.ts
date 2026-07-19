@@ -123,7 +123,7 @@ test("!status summarizes repo, session, context usage, and auto-approve", async 
   const withInfo = { ...c, sessionInfo: async () => ({
     cwd: "/z2/squad", branch: "feat/cc-gateway",
     sessionId: "ab96066f", name: "squad-f1", status: "idle", model: "claude-fable-5",
-    paneMode: "accept edits", contextTokens: 32294, contextWindow: 1_000_000, auto: true,
+    paneMode: "accept edits", tmuxSession: "cc_agent_squad_x", contextTokens: 32294, contextWindow: 1_000_000, auto: true,
   }) };
   const r = await routeCommand({ cmd: "status", args: [] }, withInfo);
   expect(r.reply).toContain("`/z2/squad` (feat/cc-gateway)");
@@ -132,6 +132,7 @@ test("!status summarizes repo, session, context usage, and auto-approve", async 
   expect(r.reply).toContain("32.3k/1.0M tokens (3%)");
   expect(r.reply).toContain("mode: accept edits");
   expect(r.reply).toContain("auto-approve: ON");
+  expect(r.reply).toContain("tmux attach -t cc_agent_squad_x");
 });
 
 test("!status without live info falls back and points at !screen", async () => {
