@@ -5,7 +5,8 @@ import { SessionStore, encodeHandle, decodeHandle, tmuxSessionName } from "./ses
 import { writeMode } from "./policy.ts";
 import { mapTranscriptLine } from "./events.ts";
 import type { AcpEvent } from "./acp-types.ts";
-import { existsSync, statSync } from "node:fs";
+import { existsSync, statSync, readFileSync } from "node:fs";
+import { encodeWorkdir } from "./sessions.ts";
 
 export interface RuntimeDeps {
   run: Run; home: string; stateDir: string;
@@ -18,6 +19,22 @@ export interface Handle { sessionKey: string; backend: string; runtimeSessionNam
 const BACKEND_ID = "acp-tmux";
 const IDLE_CONFIRMATIONS = 2;
 const MAX_POLLS = 4000;
+
+// Exact transcript for the pane's claude: Claude Code writes ~/.claude/sessions/<pid>.json
+// ({sessionId, cwd, …}) at boot, and the transcript is projects/<enc(cwd)>/<sessionId>.jsonl.
+// Beats newest-mtime guessing, which adopts a DIFFERENT claude's transcript whenever another
+// session (e.g. the user's own interactive claude) shares the project dir.
+function transcriptViaPid(run: Run, tmuxSession: string, home: string): string | null {
+  const r = run(["display-message", "-p", "-t", tmuxSession, "#{pane_pid}"]);
+  const pid = r.exitCode === 0 ? r.stdout.trim() : "";
+  if (!/^\d+$/.test(pid)) return null;
+  try {
+    const j = JSON.parse(readFileSync(`${home}/.claude/sessions/${pid}.json`, "utf8"));
+    if (typeof j.sessionId === "string" && typeof j.cwd === "string")
+      return `${home}/.claude/projects/${encodeWorkdir(j.cwd)}/${j.sessionId}.jsonl`;
+  } catch {}
+  return null;
+}
 
 export function buildRuntime(deps: RuntimeDeps) {
   const store = new SessionStore();
@@ -66,12 +83,14 @@ export function buildRuntime(deps: RuntimeDeps) {
     // dialog and holds until the input box is ready (injectPrompt alone would fail the turn).
     await waitForPrompt(deps.run, tmuxSessionName(key), deps.promptTimeoutMs, deps.sleep);
     const spawnedAt = store.spawnedAt(key);
-    // Adopting a live session (spawnedAt 0): resolve its transcript BEFORE the prompt lands and
-    // start past the existing content — offset 0 on a pre-existing file replays whole-session
-    // history into this turn's stream (the "duplicated previous reply" bug).
+    // Resolve the transcript BEFORE the prompt lands whenever possible, and start past any
+    // existing content — pre-inject content is never this turn's (adopted live sessions carry
+    // whole-session history; --resume forks carry copied history), and offset 0 on such a file
+    // replays it all into this turn's reply (the "duplicated previous reply" bug).
     let tpath = store.get(key)!.transcriptPath;
-    if ((!tpath || !existsSync(tpath)) && spawnedAt === 0) {
-      const cand = deps.findTranscript(input.handle.cwd ?? deps.home, key);
+    if (!tpath || !existsSync(tpath)) {
+      const cand = transcriptViaPid(deps.run, tmuxSessionName(key), deps.home)
+        ?? (spawnedAt === 0 ? deps.findTranscript(input.handle.cwd ?? deps.home, key) : null);
       if (cand && !cand.endsWith("/pending.jsonl") && existsSync(cand)) {
         tpath = cand; store.get(key)!.transcriptPath = cand;
         store.setOffset(key, statSync(cand).size);
@@ -83,12 +102,14 @@ export function buildRuntime(deps: RuntimeDeps) {
     let sawBusy = false, sawOutput = false, idle = 0, polls = 0;
     while (polls++ < MAX_POLLS) {
       if (input.signal?.aborted) { yield { type: "done", stopReason: "cancelled" }; return; }
-      // C2: lazily (re)resolve the transcript until a real file exists — fixes the first-turn race.
-      // Fresh spawns only accept files written at/after spawnedAt: the mtime gate rejects an older
-      // session's transcript (post-!new the newest .jsonl is the KILLED session's — the wrong one).
+      // C2: lazily (re)resolve the transcript until a real file exists — fixes the first-turn race
+      // (a fresh claude writes its .jsonl only on the first prompt). Prefer the pid-exact path; the
+      // mtime-gated fallback rejects an older session's transcript (post-!new the newest .jsonl is
+      // the KILLED session's) but can still misfire when another claude shares the project dir.
       if (!tpath || tpath.endsWith("/pending.jsonl") || !existsSync(tpath)) {
-        const cand = deps.findTranscript(input.handle.cwd ?? deps.home, key);
-        if (cand && !cand.endsWith("/pending.jsonl") && existsSync(cand) && statSync(cand).mtimeMs >= spawnedAt) {
+        const exact = transcriptViaPid(deps.run, tmuxSessionName(key), deps.home);
+        const cand = exact ?? deps.findTranscript(input.handle.cwd ?? deps.home, key);
+        if (cand && !cand.endsWith("/pending.jsonl") && existsSync(cand) && (exact || statSync(cand).mtimeMs >= spawnedAt)) {
           tpath = cand; store.get(key)!.transcriptPath = cand;
         }
       }

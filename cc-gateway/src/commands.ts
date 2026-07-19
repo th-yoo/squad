@@ -1,16 +1,23 @@
 export interface ManagerLike {
   cancelSession(a: { sessionKey: string; reason?: string }): Promise<void>;
   setSessionRuntimeMode(a: { sessionKey: string; runtimeMode: string }): Promise<void>;
-  initializeSession(a: { sessionKey: string; resumeSessionId?: string }): Promise<void>;
+  initializeSession(a: { sessionKey: string; resumeSessionId?: string; cwd?: string }): Promise<void>;
   closeSession(a: { sessionKey: string; discardPersistentState?: boolean; reason?: string }): Promise<void>;
 }
 export interface PaneOps { snapshot(): string; keys(ks: string[]): void; }
 export interface SessionInfo { id: string; mtime: number; hint: string; }
-export interface CmdCtx { sessionKey: string; manager: ManagerLike; pane: PaneOps; listSessions?: () => SessionInfo[]; }
+export interface RoomInfo { id: string; cwd: string; current?: boolean; }
+export interface CmdCtx {
+  sessionKey: string; manager: ManagerLike; pane: PaneOps;
+  listSessions?: () => SessionInfo[];
+  rooms?: () => RoomInfo[];                       // configured agents.list projects
+  resolvePath?: (p: string) => string | null;     // expand ~, mkdir -p, return abs path (null = invalid)
+}
 export interface CmdOutcome { reply: string; }
 
 const HELP = ["*acp-tmux commands*", "`!help` — this list", "`!auto on|off` — tool auto-approve (ACP mode)",
-  "`!stop` — interrupt the current turn", "`!new` — start a fresh session", "`!resume [id]` — list sessions / resume one",
+  "`!stop` — interrupt the current turn", "`!new [path]` — fresh session (optionally in a new/other directory)",
+  "`!resume [id]` — list sessions / resume one", "`!use [room]` — list configured rooms / switch to one",
   "`!status` — pane snapshot", "`!keys <k>…` — raw tmux keys", "`!mode` — cycle permission mode (Shift+Tab)"].join("\n");
 
 export function parseCommand(text: string): { cmd: string; args: string[] } | null {
@@ -30,7 +37,29 @@ export async function routeCommand(p: { cmd: string; args: string[] }, c: CmdCtx
       await manager.setSessionRuntimeMode({ sessionKey, runtimeMode: on ? "auto" : "normal" });
       return { reply: on ? "✅ auto-approve ON" : "🔐 auto-approve OFF" };
     }
-    case "new": await manager.closeSession({ sessionKey, discardPersistentState: true, reason: "new" }); await manager.initializeSession({ sessionKey }); return { reply: "🆕 fresh session" };
+    case "new": {
+      let cwd: string | undefined;
+      if (p.args[0]) {
+        const dir = c.resolvePath?.(p.args[0]);
+        if (!dir) return { reply: `⚠️ cannot use path \`${p.args[0]}\` — absolute or \`~/\` path required` };
+        cwd = dir;
+      }
+      await manager.closeSession({ sessionKey, discardPersistentState: true, reason: "new" });
+      await manager.initializeSession({ sessionKey, ...(cwd ? { cwd } : {}) });
+      return { reply: cwd ? `🆕 fresh session in \`${cwd}\`` : "🆕 fresh session" };
+    }
+    case "use": {
+      const rooms = c.rooms?.() ?? [];
+      if (!p.args[0]) {
+        if (!rooms.length) return { reply: "no rooms configured — add agents.list entries in openclaw.json" };
+        return { reply: ["*rooms* — `!use <room>`", ...rooms.map((r) => `${r.current ? "▶ " : ""}\`${r.id}\` · ${r.cwd}`)].join("\n") };
+      }
+      const room = rooms.find((r) => r.id === p.args[0]!.toLowerCase());
+      if (!room) return { reply: `⚠️ unknown room \`${p.args[0]}\` — \`!use\` lists rooms` };
+      await manager.closeSession({ sessionKey, discardPersistentState: true, reason: "use" });
+      await manager.initializeSession({ sessionKey, cwd: room.cwd });
+      return { reply: `🚪 switched to \`${room.id}\` · ${room.cwd}` };
+    }
     case "resume": {
       if (!p.args[0]) {
         const ss = c.listSessions?.() ?? [];

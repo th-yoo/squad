@@ -2,7 +2,7 @@
 import { registerAcpRuntimeBackend, unregisterAcpRuntimeBackend, tryDispatchAcpReplyHook } from "openclaw/plugin-sdk/acp-runtime-backend";
 import { getAcpSessionManager } from "openclaw/plugin-sdk/acp-runtime";
 import { homedir } from "node:os";
-import { readdirSync, statSync, openSync, readSync, closeSync } from "node:fs";
+import { readdirSync, statSync, openSync, readSync, closeSync, mkdirSync } from "node:fs";
 import { tmuxRun, capturePane } from "./src/spawn.ts";
 import { encodeWorkdir } from "./src/sessions.ts";
 import { tmuxSessionName } from "./src/session-state.ts";
@@ -78,6 +78,10 @@ export default {
       // cwd or the manager spawns the fresh claude in $HOME (untrusted dir, wrong transcripts).
       const agentId = sessionKey.split(":")[1] ?? "";
       const agentCwd = cfg?.agents?.list?.find((a: any) => a?.id === agentId)?.runtime?.acp?.cwd;
+      // The session's LIVE cwd (post !use/!new <path>) — manager meta wins over the config default.
+      let liveCwd: string | undefined;
+      try { const r = manager.resolveSession({ cfg, sessionKey }); if (r?.kind === "ready") liveCwd = r.meta?.cwd ?? undefined; } catch {}
+      const effCwd = liveCwd ?? agentCwd;
       const m = {
         cancelSession: (a: any) => manager.cancelSession({ cfg, ...a }),
         setSessionRuntimeMode: (a: any) => manager.setSessionRuntimeMode({ cfg, ...a }),
@@ -94,14 +98,23 @@ export default {
         keys: (ks: string[]) => { tmuxRun(["send-keys", "-t", sess, ...ks]); },
       };
       const listSessions = () => {
-        const dir = `${home}/.claude/projects/${encodeWorkdir(agentCwd ?? home)}`;
+        const dir = `${home}/.claude/projects/${encodeWorkdir(effCwd ?? home)}`;
         try {
           return readdirSync(dir).filter((n) => n.endsWith(".jsonl"))
             .map((n) => ({ id: n.slice(0, -6), mtime: statSync(`${dir}/${n}`).mtimeMs, hint: sessionHint(`${dir}/${n}`) }))
             .sort((a, b) => b.mtime - a.mtime).slice(0, 5);
         } catch { return []; }
       };
-      const outcome = await routeCommand(parsed, { sessionKey, manager: m, pane, listSessions });
+      const rooms = () => (cfg?.agents?.list ?? [])
+        .map((a: any) => ({ id: String(a?.id ?? ""), cwd: String(a?.runtime?.acp?.cwd ?? "") }))
+        .filter((r: any) => r.id && r.cwd)
+        .map((r: any) => ({ ...r, current: r.cwd === effCwd }));
+      const resolvePath = (p: string): string | null => {
+        const abs = p.replace(/^~(?=\/|$)/, home);
+        if (!abs.startsWith("/")) return null;
+        try { mkdirSync(abs, { recursive: true }); return abs; } catch { return null; }
+      };
+      const outcome = await routeCommand(parsed, { sessionKey, manager: m, pane, listSessions, rooms, resolvePath });
       return { handled: true, text: outcome.reply };
     });
   },

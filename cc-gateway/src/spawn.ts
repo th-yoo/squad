@@ -64,32 +64,39 @@ export async function injectPrompt(
   // window is dropped. Settle, then retry — C-u clears the box (incl. any prompt suggestion) before
   // each attempt so a retry can never duplicate.
   await sleep(600);
-  let typed = false;
-  // 40 attempts ≈ 22s: right after a trust-accept/boot the TUI draws its box but still swallows
-  // keystrokes for many seconds — a ~7s budget gave up while the pane was still initializing.
-  for (let i = 0; i < 40; i++) {
-    // No ❯ box means a stray mode toggle (shell "!", slash menu) owns the composer from a previous
-    // failed attempt — Escape exits it; on a normal idle box Escape is a harmless clear. Never
-    // Escape the trust dialog (Esc there cancels/exits claude) — waitForPrompt accepts it instead.
-    const screen = capturePane(run, session);
-    if (!activeBox(screen) && !TRUST_DIALOG.test(screen)) {
-      run(["send-keys", "-t", session, "Escape"]);
+  // Outer rounds cover a booting TUI that swallows keystrokes (or resets its box on a late
+  // repaint) — each round re-types from scratch; C-u before typing makes retries duplicate-safe.
+  for (let round = 0; round < 6; round++) {
+    let typed = false;
+    for (let i = 0; i < 12; i++) {
+      // No ❯ box means a stray mode toggle (shell "!", slash menu) owns the composer from a previous
+      // failed attempt — Escape exits it; on a normal idle box Escape is a harmless clear. Never
+      // Escape the trust dialog (Esc there cancels/exits claude) — waitForPrompt accepts it instead.
+      const screen = capturePane(run, session);
+      if (!activeBox(screen) && !TRUST_DIALOG.test(screen)) {
+        run(["send-keys", "-t", session, "Escape"]);
+        await sleep(150);
+      }
+      run(["send-keys", "-t", session, "C-u"]);
       await sleep(150);
+      run(["send-keys", "-t", session, "-l", "--", literal]);
+      await sleep(400);
+      const box = activeBox(capturePane(run, session));
+      if (box.includes(marker) && box.split(marker).length === 2) { typed = true; break; } // exactly one copy present
     }
-    run(["send-keys", "-t", session, "C-u"]);
-    await sleep(150);
-    run(["send-keys", "-t", session, "-l", "--", literal]);
-    await sleep(400);
-    const box = activeBox(capturePane(run, session));
-    if (box.includes(marker) && box.split(marker).length === 2) { typed = true; break; } // exactly one copy present
-  }
-  if (!typed) return false;
-  for (let i = 0; i < 8; i++) {
-    run(["send-keys", "-t", session, "Enter"]);
-    await sleep(400);
-    const screen = capturePane(run, session);
-    // submitted when the box no longer holds our text, OR claude has started generating on it
-    if (!activeBox(screen).includes(marker) || isBusy(screen)) return true;
+    if (!typed) continue;
+    for (let i = 0; i < 6; i++) {
+      run(["send-keys", "-t", session, "Enter"]);
+      await sleep(400);
+      const screen = capturePane(run, session);
+      if (isBusy(screen)) return true; // generating on it
+      const box = activeBox(screen);
+      const outsideBox = screen.replace(box, "");
+      // Truly submitted = the text left the box AND claude echoed it into the transcript area.
+      // A cleared box WITHOUT the echo is a TUI reset that swallowed the text — re-type.
+      if (!box.includes(marker) && outsideBox.includes(marker)) return true;
+      if (!box.includes(marker) && !outsideBox.includes(marker)) break;
+    }
   }
   return false;
 }

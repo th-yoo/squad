@@ -23,7 +23,12 @@ function harness(transcript: string, opts: { busyPolls: number; onSubmitAppend?:
       }
       return { stdout: "", exitCode: 0 };
     }
-    if (a[0] === "capture-pane") { captures++; return { stdout: captures <= opts.busyPolls ? `w\n❯ ${box}\n  esc to interrupt\n` : `w\n❯ ${box}\n`, exitCode: 0 }; }
+    if (a[0] === "capture-pane") {
+      captures++;
+      // Like real claude: submitted prompts are echoed into the transcript area above the box.
+      const echo = submitted.length ? `❯ ${submitted[submitted.length - 1]}\n` : "";
+      return { stdout: `w\n${echo}❯ ${box}\n${captures <= opts.busyPolls ? "  esc to interrupt\n" : ""}`, exitCode: 0 };
+    }
     return { stdout: "", exitCode: 0 };
   };
   const rt = buildRuntime({ run, home: "/home/u", stateDir: mkdtempSync(join(tmpdir(), "acp-rt2-")), sleep: async () => {}, promptTimeoutMs: 1000, findTranscript: () => transcript });

@@ -69,6 +69,49 @@ test("!resume <id> recycles the pane then resumes that session", async () => {
   expect(calls).toEqual(["close:discard", "init:xyz-9"]);
 });
 
+test("!new <path> resolves the path and re-inits with that cwd", async () => {
+  const { calls, c } = ctx();
+  const withPath = { ...c, resolvePath: (p: string) => (p.startsWith("~") ? `/home/u${p.slice(1)}` : p.startsWith("/") ? p : null) };
+  const r = await routeCommand({ cmd: "new", args: ["~/proj/x"] }, withPath);
+  expect(calls).toEqual(["close:discard", "init:fresh"]);
+  expect(r.reply).toContain("/home/u/proj/x");
+});
+
+test("!new <relative-path> is rejected without touching the session", async () => {
+  const { calls, c } = ctx();
+  const withPath = { ...c, resolvePath: (p: string) => (p.startsWith("/") ? p : null) };
+  const r = await routeCommand({ cmd: "new", args: ["proj/x"] }, withPath);
+  expect(calls).toEqual([]);
+  expect(r.reply).toContain("cannot use path");
+});
+
+test("bare !use lists rooms, marking the current one", async () => {
+  const { c } = ctx();
+  const withRooms = { ...c, rooms: () => [
+    { id: "squad", cwd: "/z2/squad", current: true },
+    { id: "meta-harness", cwd: "/z2/meta-harness" },
+  ] };
+  const r = await routeCommand({ cmd: "use", args: [] }, withRooms);
+  expect(r.reply).toContain("▶ `squad`");
+  expect(r.reply).toContain("`meta-harness`");
+});
+
+test("!use <room> recycles the session into the room's cwd", async () => {
+  const { calls, c } = ctx();
+  const withRooms = { ...c, rooms: () => [{ id: "meta-harness", cwd: "/z2/meta-harness" }] };
+  const r = await routeCommand({ cmd: "use", args: ["meta-harness"] }, withRooms);
+  expect(calls).toEqual(["close:discard", "init:fresh"]);
+  expect(r.reply).toContain("meta-harness");
+});
+
+test("!use <unknown> replies with a hint, session untouched", async () => {
+  const { calls, c } = ctx();
+  const withRooms = { ...c, rooms: () => [{ id: "squad", cwd: "/z2/squad" }] };
+  const r = await routeCommand({ cmd: "use", args: ["nope"] }, withRooms);
+  expect(calls).toEqual([]);
+  expect(r.reply).toContain("unknown room");
+});
+
 test("!status returns the pane snapshot", async () => {
   const { c } = ctx();
   const r = await routeCommand({ cmd: "status", args: [] }, c);
