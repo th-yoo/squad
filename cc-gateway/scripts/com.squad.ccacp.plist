@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Template. Copy to ~/Library/LaunchAgents/ and load ONLY during the live cutover (stop
+     com.squad.slack-gateway first — shared Squad Slack app, one Socket Mode session per app).
+     launchctl bootstrap gui/501 ~/Library/LaunchAgents/com.squad.ccacp.plist -->
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>com.squad.ccacp</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/bin/bash</string>
+    <string>REPLACE_WITH_HOME/z2/squad/cc-gateway/scripts/ccacp-launchd.sh</string>
+  </array>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>StandardOutPath</key><string>REPLACE_WITH_HOME/.openclaw-ccacp/gateway.log</string>
+  <key>StandardErrorPath</key><string>REPLACE_WITH_HOME/.openclaw-ccacp/gateway.log</string>
+</dict>
+</plist>
