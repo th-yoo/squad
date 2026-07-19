@@ -15,22 +15,24 @@ const BACKEND_ID = "acp-tmux";
 // Resolve the newest transcript for a spawned session's cwd (Claude Code writes
 // ~/.claude/projects/<enc>/<uuid>.jsonl). Returns a "…/pending.jsonl" sentinel until one exists.
 // Current context size ≈ the LAST assistant message's usage: everything the model read plus what
-// it wrote. Tail-read only — transcripts grow to megabytes.
-const lastContextTokens = (path: string): number | null => {
+// it wrote. Also carries that message's model id. Tail-read only — transcripts grow to megabytes.
+const lastAssistantMeta = (path: string): { tokens: number | null; model: string } => {
+  const out: { tokens: number | null; model: string } = { tokens: null, model: "" };
   try {
     const size = statSync(path).size;
     const fd = openSync(path, "r"); const buf = Buffer.alloc(Math.min(size, 262144));
     const n = readSync(fd, buf, 0, buf.length, Math.max(0, size - buf.length)); closeSync(fd);
-    let tokens: number | null = null;
     for (const line of buf.toString("utf8", 0, n).split("\n")) {
       try {
         const o = JSON.parse(line);
-        const u = o?.type === "assistant" ? o.message?.usage : null;
-        if (u) tokens = (u.input_tokens ?? 0) + (u.cache_creation_input_tokens ?? 0) + (u.cache_read_input_tokens ?? 0) + (u.output_tokens ?? 0);
+        if (o?.type !== "assistant") continue;
+        const u = o.message?.usage;
+        if (u) out.tokens = (u.input_tokens ?? 0) + (u.cache_creation_input_tokens ?? 0) + (u.cache_read_input_tokens ?? 0) + (u.output_tokens ?? 0);
+        if (typeof o.message?.model === "string") out.model = o.message.model;
       } catch {}
     }
-    return tokens;
-  } catch { return null; }
+  } catch {}
+  return out;
 };
 
 const gitBranch = (cwd: string): string => {
@@ -149,10 +151,12 @@ export default {
           const j = JSON.parse(readFileSync(`${home}/.claude/sessions/${pid}.json`, "utf8"));
           if (typeof j.sessionId !== "string" || typeof j.cwd !== "string") return null;
           const stateDir = process.env.OPENCLAW_STATE_DIR ?? `${home}/.openclaw-ccacp`;
+          const meta = lastAssistantMeta(`${home}/.claude/projects/${encodeWorkdir(j.cwd)}/${j.sessionId}.jsonl`);
           return {
             cwd: j.cwd, branch: gitBranch(j.cwd),
             sessionId: j.sessionId, name: String(j.name ?? ""), status: String(j.status ?? ""),
-            contextTokens: lastContextTokens(`${home}/.claude/projects/${encodeWorkdir(j.cwd)}/${j.sessionId}.jsonl`),
+            model: meta.model,
+            contextTokens: meta.tokens,
             contextWindow: 200_000,
             auto: readMode(stateDir, sessionKey) === "auto",
           };
