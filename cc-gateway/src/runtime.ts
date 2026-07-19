@@ -17,7 +17,7 @@ export interface EnsureInput { sessionKey: string; agent: string; mode: "persist
 export interface Handle { sessionKey: string; backend: string; runtimeSessionName: string; cwd?: string; }
 
 const BACKEND_ID = "acp-tmux";
-const IDLE_CONFIRMATIONS = 2;
+const IDLE_CONFIRMATIONS = 4;
 const MAX_POLLS = 4000;
 
 // Exact transcript for the pane's claude: Claude Code writes ~/.claude/sessions/<pid>.json
@@ -100,6 +100,10 @@ export function buildRuntime(deps: RuntimeDeps) {
       yield { type: "error", message: "could not submit prompt to pane" }; yield { type: "done", stopReason: "failed" }; return;
     }
     let sawBusy = false, sawOutput = false, idle = 0, polls = 0;
+    // tool_use without its tool_result yet = a tool is in flight. The pane's busy marker can
+    // flicker off mid-tool, and 4 quiet polls (~600ms) would end the turn before the result —
+    // the idle exit must not fire while any tool call is unresolved (MAX_POLLS still bounds us).
+    const pendingTools = new Set<string>();
     while (polls++ < MAX_POLLS) {
       if (input.signal?.aborted) { yield { type: "done", stopReason: "cancelled" }; return; }
       // C2: lazily (re)resolve the transcript until a real file exists — fixes the first-turn race
@@ -115,10 +119,19 @@ export function buildRuntime(deps: RuntimeDeps) {
       }
       if (tpath && existsSync(tpath)) {
         const r = await readNew(tpath, store.offset(key));
-        if (r.lines.length) { for (const line of r.lines) for (const ev of mapTranscriptLine(line)) { sawOutput = true; yield ev; } store.setOffset(key, r.offset); }
+        if (r.lines.length) {
+          for (const line of r.lines) for (const ev of mapTranscriptLine(line)) {
+            if (ev.type === "tool_call" && typeof ev.toolCallId === "string") {
+              if (ev.status === "in_progress") pendingTools.add(ev.toolCallId);
+              else pendingTools.delete(ev.toolCallId);
+            }
+            sawOutput = true; yield ev;
+          }
+          store.setOffset(key, r.offset);
+        }
         const busy = isBusy(capturePane(deps.run, st.pane));
         if (busy) { sawBusy = true; idle = 0; }
-        else if (r.lines.length === 0) { idle++; if ((sawBusy || sawOutput) && idle >= IDLE_CONFIRMATIONS) { yield { type: "done", stopReason: "end_turn" }; return; } }
+        else if (r.lines.length === 0) { idle++; if ((sawBusy || sawOutput) && pendingTools.size === 0 && idle >= IDLE_CONFIRMATIONS) { yield { type: "done", stopReason: "end_turn" }; return; } }
         else idle = 0;
       } else {
         if (isBusy(capturePane(deps.run, st.pane))) { sawBusy = true; idle = 0; } else idle++;

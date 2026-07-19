@@ -8,7 +8,7 @@ import { buildRuntime } from "../src/runtime.ts";
 // Scripted pane: busy for `busyPolls` capture calls, then idle. Records submitted prompts.
 // onSubmitAppend mimics claude: transcript lines are written only AFTER the prompt submits —
 // pre-turn content is session history and must NOT stream (spawnedAt/offset gating).
-function harness(transcript: string, opts: { busyPolls: number; onSubmitAppend?: string }) {
+function harness(transcript: string, opts: { busyPolls: number; onSubmitAppend?: string; appendAtCapture?: { count: number; lines: string } }) {
   let captures = 0; const submitted: string[] = []; let box = "";
   const run: Run = (a) => {
     if (a[0] === "has-session") return { stdout: "", exitCode: 0 };
@@ -25,6 +25,7 @@ function harness(transcript: string, opts: { busyPolls: number; onSubmitAppend?:
     }
     if (a[0] === "capture-pane") {
       captures++;
+      if (opts.appendAtCapture && captures === opts.appendAtCapture.count) appendFileSync(transcript, opts.appendAtCapture.lines);
       // Like real claude: submitted prompts are echoed into the transcript area above the box.
       const echo = submitted.length ? `❯ ${submitted[submitted.length - 1]}\n` : "";
       return { stdout: `w\n${echo}❯ ${box}\n${captures <= opts.busyPolls ? "  esc to interrupt\n" : ""}`, exitCode: 0 };
@@ -60,6 +61,23 @@ test("runTurn completes a short reply even when the pane is NEVER observed busy 
   for await (const e of rt.runTurn({ handle: h, text: "hi", requestId: "r0" })) events.push(e);
   expect(events.some((e) => e.type === "text_delta" && e.text === "quick")).toBe(true);
   expect(events.at(-1)).toEqual({ type: "done", stopReason: "end_turn" }); // no ~10min stall
+});
+
+test("runTurn does not idle-out while a tool call is pending; streams its late result", async () => {
+  const t = join(mkdtempSync(join(tmpdir(), "acp-tx3-")), "t.jsonl"); writeFileSync(t, "");
+  const toolUse = JSON.stringify({ type: "assistant", message: { content: [{ type: "tool_use", id: "tc1", name: "Bash", input: { command: "git log" } }] } }) + "\n";
+  const toolDone =
+    JSON.stringify({ type: "user", message: { content: [{ type: "tool_result", tool_use_id: "tc1", content: "1a045d2" }] } }) + "\n" +
+    JSON.stringify({ type: "assistant", message: { content: [{ type: "text", text: "1a045d2" }] } }) + "\n";
+  // Pane is busy only for the first poll; the tool "runs" quietly for ~25 captures — far past
+  // IDLE_CONFIRMATIONS — before its result lands. Pre-guard code ended the turn in that gap.
+  const { rt } = harness(t, { busyPolls: 1, onSubmitAppend: toolUse, appendAtCapture: { count: 30, lines: toolDone } });
+  const h = await rt.ensureSession({ sessionKey: "s", agent: "claude", mode: "persistent", cwd: "/w/proj" });
+  const events: any[] = [];
+  for await (const e of rt.runTurn({ handle: h, text: "run git log", requestId: "r3" })) events.push(e);
+  expect(events.some((e) => e.type === "tool_call" && e.status === "completed")).toBe(true);
+  expect(events.some((e) => e.type === "text_delta" && e.text === "1a045d2")).toBe(true);
+  expect(events.at(-1)).toEqual({ type: "done", stopReason: "end_turn" });
 });
 
 test("runTurn aborts on signal with a cancelled done", async () => {
