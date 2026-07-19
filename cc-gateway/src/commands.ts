@@ -11,6 +11,7 @@ export interface StatusInfo {
   cwd: string; branch: string;                    // branch "" when not a git repo
   sessionId: string; name: string; status: string;
   model: string;                                  // "" until the session's first reply
+  paneMode: string;                               // Shift+Tab permission mode; "" when unreadable
   contextTokens: number | null;                   // null until the session's first reply
   contextWindow: number;
   auto: boolean;
@@ -97,6 +98,7 @@ export async function routeCommand(p: { cmd: string; args: string[] }, c: CmdCtx
         `session: \`${s.sessionId}\`${s.name ? ` · ${s.name}` : ""}${s.status ? ` · ${s.status}` : ""}`,
         ...(s.model ? [`model: \`${s.model}\``] : []),
         context,
+        ...(s.paneMode ? [`mode: ${s.paneMode} (\`!mode\` cycles)`] : []),
         `auto-approve: ${s.auto ? "ON" : "OFF"}`,
       ].join("\n") };
     }

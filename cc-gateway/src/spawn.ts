@@ -40,6 +40,15 @@ export function capturePane(run: Run, session: string): string {
   return r.exitCode === 0 ? r.stdout : "";
 }
 
+/**
+ * Permission mode from the pane's status footer — "⏸ manual mode on", "⏵⏵ accept edits on
+ * (shift+tab to cycle)", "⏸ plan mode on", "⏵⏵ auto mode on". "" when no footer is visible.
+ */
+export function paneMode(screen: string): string {
+  const m = screen.match(/[⏸⏵]+\s+([a-z][a-z ]*?)(?:\smode)?\son\b/);
+  return m ? m[1]!.trim() : "";
+}
+
 /** The active input box is the last line beginning with the prompt char. */
 export function activeBox(screen: string): string {
   const lines = screen.split("\n");

@@ -5,7 +5,7 @@ import { homedir } from "node:os";
 import { spawnSync } from "node:child_process";
 import { readdirSync, statSync, openSync, readSync, closeSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
-import { tmuxRun, capturePane } from "./src/spawn.ts";
+import { tmuxRun, capturePane, paneMode } from "./src/spawn.ts";
 import { encodeWorkdir } from "./src/sessions.ts";
 import { tmuxSessionName } from "./src/session-state.ts";
 import { readMode } from "./src/policy.ts";
@@ -205,6 +205,7 @@ export default {
             cwd: j.cwd, branch: gitBranch(j.cwd),
             sessionId: j.sessionId, name: String(j.name ?? ""), status: String(j.status ?? ""),
             model: meta.model,
+            paneMode: paneMode(capturePane(tmuxRun, sess)),
             contextTokens: meta.tokens,
             contextWindow: await contextWindowFor(meta.model, home),
             auto: readMode(stateDir, sessionKey) === "auto",
