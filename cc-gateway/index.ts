@@ -46,10 +46,12 @@ export default {
     // Claim turns for ACP-bound sessions; without this openclaw falls back to the
     // embedded agent (which needs a provider API key) and our backend never runs.
     api.on("reply_dispatch", (event: any, ctx: any) => tryDispatchAcpReplyHook(event, ctx));
-    api.on("inbound_claim", async (event: any) => {
+    // before_dispatch (not inbound_claim): inbound_claim only fires for plugin-owned
+    // conversation bindings; config bindings[] routes reach before_dispatch → reply_dispatch.
+    api.on("before_dispatch", async (event: any) => {
       const parsed = parseCommand(String(event.content ?? "")); if (!parsed) return;
       const sessionKey: string | undefined = event.sessionKey; // OPTIONAL on the event
-      if (!sessionKey) return { handled: true, reply: { text: "no active session here yet — send a message first" } };
+      if (!sessionKey) return { handled: true, text: "no active session here yet — send a message first" };
       const manager: any = getAcpSessionManager(); const sess = tmuxSessionName(sessionKey);
       const m = {
         cancelSession: (a: any) => manager.cancelSession({ cfg, ...a }),
@@ -62,7 +64,7 @@ export default {
         keys: (ks: string[]) => { tmuxRun(["send-keys", "-t", sess, ...ks]); },
       };
       const outcome = await routeCommand(parsed, { sessionKey, manager: m, pane });
-      return { handled: true, reply: { text: outcome.reply } };
+      return { handled: true, text: outcome.reply };
     });
   },
 };

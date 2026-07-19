@@ -57,15 +57,24 @@ export async function injectPrompt(
   run: Run, session: string, text: string, sleep: (ms: number) => Promise<void>,
 ): Promise<boolean> {
   const marker = text.slice(0, 24);
+  // A leading "!" or "/" typed into an EMPTY box toggles claude's shell/slash mode instead of
+  // entering text — type such prompts with a leading space so they stay literal.
+  const literal = /^[!/]/.test(text) ? ` ${text}` : text;
   // A just-spawned claude shows its input box a beat before it accepts keystrokes; typing into that
   // window is dropped. Settle, then retry — C-u clears the box (incl. any prompt suggestion) before
   // each attempt so a retry can never duplicate.
   await sleep(600);
   let typed = false;
   for (let i = 0; i < 12; i++) {
+    // No ❯ box means a stray mode toggle (shell "!", slash menu) owns the composer from a previous
+    // failed attempt — Escape exits it; on a normal idle box Escape is a harmless clear.
+    if (!activeBox(capturePane(run, session))) {
+      run(["send-keys", "-t", session, "Escape"]);
+      await sleep(150);
+    }
     run(["send-keys", "-t", session, "C-u"]);
     await sleep(150);
-    run(["send-keys", "-t", session, "-l", "--", text]);
+    run(["send-keys", "-t", session, "-l", "--", literal]);
     await sleep(400);
     const box = activeBox(capturePane(run, session));
     if (box.includes(marker) && box.split(marker).length === 2) { typed = true; break; } // exactly one copy present
