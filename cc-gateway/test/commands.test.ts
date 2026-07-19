@@ -112,10 +112,30 @@ test("!use <unknown> replies with a hint, session untouched", async () => {
   expect(r.reply).toContain("unknown room");
 });
 
-test("!status returns the pane snapshot", async () => {
+test("!screen returns the pane snapshot", async () => {
+  const { c } = ctx();
+  const r = await routeCommand({ cmd: "screen", args: [] }, c);
+  expect(r.reply).toContain("PANE-SNAP");
+});
+
+test("!status summarizes repo, session, context usage, and auto-approve", async () => {
+  const { c } = ctx();
+  const withInfo = { ...c, sessionInfo: () => ({
+    cwd: "/z2/squad", branch: "feat/cc-gateway",
+    sessionId: "ab96066f", name: "squad-f1", status: "idle",
+    contextTokens: 32294, contextWindow: 200_000, auto: true,
+  }) };
+  const r = await routeCommand({ cmd: "status", args: [] }, withInfo);
+  expect(r.reply).toContain("`/z2/squad` (feat/cc-gateway)");
+  expect(r.reply).toContain("`ab96066f` · squad-f1 · idle");
+  expect(r.reply).toContain("32.3k/200.0k tokens (16%)");
+  expect(r.reply).toContain("auto-approve: ON");
+});
+
+test("!status without live info falls back and points at !screen", async () => {
   const { c } = ctx();
   const r = await routeCommand({ cmd: "status", args: [] }, c);
-  expect(r.reply).toContain("PANE-SNAP");
+  expect(r.reply).toContain("!screen");
 });
 
 test("!keys forwards raw keys to the pane", async () => {

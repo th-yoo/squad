@@ -2,10 +2,11 @@
 import { registerAcpRuntimeBackend, unregisterAcpRuntimeBackend, tryDispatchAcpReplyHook } from "openclaw/plugin-sdk/acp-runtime-backend";
 import { getAcpSessionManager } from "openclaw/plugin-sdk/acp-runtime";
 import { homedir } from "node:os";
-import { readdirSync, statSync, openSync, readSync, closeSync, mkdirSync } from "node:fs";
+import { readdirSync, statSync, openSync, readSync, closeSync, mkdirSync, readFileSync } from "node:fs";
 import { tmuxRun, capturePane } from "./src/spawn.ts";
 import { encodeWorkdir } from "./src/sessions.ts";
 import { tmuxSessionName } from "./src/session-state.ts";
+import { readMode } from "./src/policy.ts";
 import { buildRuntime } from "./src/runtime.ts";
 import { parseCommand, routeCommand } from "./src/commands.ts";
 
@@ -13,6 +14,32 @@ const BACKEND_ID = "acp-tmux";
 
 // Resolve the newest transcript for a spawned session's cwd (Claude Code writes
 // ~/.claude/projects/<enc>/<uuid>.jsonl). Returns a "…/pending.jsonl" sentinel until one exists.
+// Current context size ≈ the LAST assistant message's usage: everything the model read plus what
+// it wrote. Tail-read only — transcripts grow to megabytes.
+const lastContextTokens = (path: string): number | null => {
+  try {
+    const size = statSync(path).size;
+    const fd = openSync(path, "r"); const buf = Buffer.alloc(Math.min(size, 262144));
+    const n = readSync(fd, buf, 0, buf.length, Math.max(0, size - buf.length)); closeSync(fd);
+    let tokens: number | null = null;
+    for (const line of buf.toString("utf8", 0, n).split("\n")) {
+      try {
+        const o = JSON.parse(line);
+        const u = o?.type === "assistant" ? o.message?.usage : null;
+        if (u) tokens = (u.input_tokens ?? 0) + (u.cache_creation_input_tokens ?? 0) + (u.cache_read_input_tokens ?? 0) + (u.output_tokens ?? 0);
+      } catch {}
+    }
+    return tokens;
+  } catch { return null; }
+};
+
+const gitBranch = (cwd: string): string => {
+  try {
+    const head = readFileSync(`${cwd}/.git/HEAD`, "utf8").trim();
+    return head.startsWith("ref: refs/heads/") ? head.slice("ref: refs/heads/".length) : head.slice(0, 8);
+  } catch { return ""; }
+};
+
 // One-line hint for a transcript: its summary line if present, else the first user message.
 // Reads only the head of the file — transcripts grow to megabytes.
 const sessionHint = (path: string): string => {
@@ -114,7 +141,24 @@ export default {
         if (!abs.startsWith("/")) return null;
         try { mkdirSync(abs, { recursive: true }); return abs; } catch { return null; }
       };
-      const outcome = await routeCommand(parsed, { sessionKey, manager: m, pane, listSessions, rooms, resolvePath });
+      const sessionInfo = () => {
+        const r = tmuxRun(["display-message", "-p", "-t", sess, "#{pane_pid}"]);
+        const pid = r.exitCode === 0 ? r.stdout.trim() : "";
+        if (!/^\d+$/.test(pid)) return null;
+        try {
+          const j = JSON.parse(readFileSync(`${home}/.claude/sessions/${pid}.json`, "utf8"));
+          if (typeof j.sessionId !== "string" || typeof j.cwd !== "string") return null;
+          const stateDir = process.env.OPENCLAW_STATE_DIR ?? `${home}/.openclaw-ccacp`;
+          return {
+            cwd: j.cwd, branch: gitBranch(j.cwd),
+            sessionId: j.sessionId, name: String(j.name ?? ""), status: String(j.status ?? ""),
+            contextTokens: lastContextTokens(`${home}/.claude/projects/${encodeWorkdir(j.cwd)}/${j.sessionId}.jsonl`),
+            contextWindow: 200_000,
+            auto: readMode(stateDir, sessionKey) === "auto",
+          };
+        } catch { return null; }
+      };
+      const outcome = await routeCommand(parsed, { sessionKey, manager: m, pane, listSessions, rooms, resolvePath, sessionInfo });
       return { handled: true, text: outcome.reply };
     });
   },

@@ -7,18 +7,27 @@ export interface ManagerLike {
 export interface PaneOps { snapshot(): string; keys(ks: string[]): void; }
 export interface SessionInfo { id: string; mtime: number; hint: string; }
 export interface RoomInfo { id: string; cwd: string; current?: boolean; }
+export interface StatusInfo {
+  cwd: string; branch: string;                    // branch "" when not a git repo
+  sessionId: string; name: string; status: string;
+  contextTokens: number | null;                   // null until the session's first reply
+  contextWindow: number;
+  auto: boolean;
+}
 export interface CmdCtx {
   sessionKey: string; manager: ManagerLike; pane: PaneOps;
   listSessions?: () => SessionInfo[];
   rooms?: () => RoomInfo[];                       // configured agents.list projects
   resolvePath?: (p: string) => string | null;     // expand ~, mkdir -p, return abs path (null = invalid)
+  sessionInfo?: () => StatusInfo | null;          // live pane claude introspection
 }
 export interface CmdOutcome { reply: string; }
 
 const HELP = ["*acp-tmux commands*", "`!help` — this list", "`!auto on|off` — tool auto-approve (ACP mode)",
   "`!stop` — interrupt the current turn", "`!new [path]` — fresh session (optionally in a new/other directory)",
   "`!resume [id]` — list sessions / resume one", "`!use [room]` — list configured rooms / switch to one",
-  "`!status` — pane snapshot", "`!keys <k>…` — raw tmux keys", "`!mode` — cycle permission mode (Shift+Tab)"].join("\n");
+  "`!status` — repo · session · context usage · auto-approve", "`!screen` — raw pane snapshot",
+  "`!keys <k>…` — raw tmux keys", "`!mode` — cycle permission mode (Shift+Tab)"].join("\n");
 
 export function parseCommand(text: string): { cmd: string; args: string[] } | null {
   const t = text.trim();
@@ -74,7 +83,22 @@ export async function routeCommand(p: { cmd: string; args: string[] }, c: CmdCtx
       await manager.initializeSession({ sessionKey, resumeSessionId: p.args[0] });
       return { reply: `▶️ resumed ${p.args[0]}` };
     }
-    case "status": return { reply: "🖥 pane:\n```\n" + pane.snapshot() + "\n```" };
+    case "status": {
+      const s = c.sessionInfo?.();
+      if (!s) return { reply: "no live session info — is the pane running? (`!screen` shows the raw pane)" };
+      const kt = (n: number) => (n >= 1000 ? `${(n / 1000).toFixed(1)}k` : String(n));
+      const context = s.contextTokens === null
+        ? "context: (no reply yet)"
+        : `context: ${kt(s.contextTokens)}/${kt(s.contextWindow)} tokens (${Math.round((s.contextTokens / s.contextWindow) * 100)}%)`;
+      return { reply: [
+        "📊 *status*",
+        `repo: \`${s.cwd}\`${s.branch ? ` (${s.branch})` : ""}`,
+        `session: \`${s.sessionId}\`${s.name ? ` · ${s.name}` : ""}${s.status ? ` · ${s.status}` : ""}`,
+        context,
+        `auto-approve: ${s.auto ? "ON" : "OFF"}`,
+      ].join("\n") };
+    }
+    case "screen": return { reply: "🖥 pane:\n```\n" + pane.snapshot() + "\n```" };
     case "keys": if (!p.args.length) return { reply: "usage: `!keys <key> …`" }; pane.keys(p.args); return { reply: `⌨️ sent: ${p.args.join(" ")}` };
     case "mode": pane.keys(["BTab"]); return { reply: "🔀 mode toggled (Shift+Tab)" };
     default: return { reply: `⚠️ unknown command \`!${p.cmd}\` — try \`!help\`` };
