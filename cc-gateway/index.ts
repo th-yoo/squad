@@ -1,5 +1,5 @@
 // Merged single-plugin entry: registers the acp-tmux backend (service) AND the !-command hook.
-import { registerAcpRuntimeBackend, unregisterAcpRuntimeBackend } from "openclaw/plugin-sdk/acp-runtime-backend";
+import { registerAcpRuntimeBackend, unregisterAcpRuntimeBackend, tryDispatchAcpReplyHook } from "openclaw/plugin-sdk/acp-runtime-backend";
 import { getAcpSessionManager } from "openclaw/plugin-sdk/acp-runtime";
 import { homedir } from "node:os";
 import { readdirSync, statSync } from "node:fs";
@@ -43,6 +43,9 @@ export default {
       },
       async stop() { unregisterAcpRuntimeBackend(BACKEND_ID); },
     });
+    // Claim turns for ACP-bound sessions; without this openclaw falls back to the
+    // embedded agent (which needs a provider API key) and our backend never runs.
+    api.on("reply_dispatch", (event: any, ctx: any) => tryDispatchAcpReplyHook(event, ctx));
     api.on("inbound_claim", async (event: any) => {
       const parsed = parseCommand(String(event.content ?? "")); if (!parsed) return;
       const sessionKey: string | undefined = event.sessionKey; // OPTIONAL on the event
