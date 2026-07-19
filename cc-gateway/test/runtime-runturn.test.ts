@@ -6,7 +6,9 @@ import type { Run } from "../src/run.ts";
 import { buildRuntime } from "../src/runtime.ts";
 
 // Scripted pane: busy for `busyPolls` capture calls, then idle. Records submitted prompts.
-function harness(transcript: string, opts: { busyPolls: number }) {
+// onSubmitAppend mimics claude: transcript lines are written only AFTER the prompt submits —
+// pre-turn content is session history and must NOT stream (spawnedAt/offset gating).
+function harness(transcript: string, opts: { busyPolls: number; onSubmitAppend?: string }) {
   let captures = 0; const submitted: string[] = []; let box = "";
   const run: Run = (a) => {
     if (a[0] === "has-session") return { stdout: "", exitCode: 0 };
@@ -15,7 +17,10 @@ function harness(transcript: string, opts: { busyPolls: number }) {
       const rest = a.slice(1);
       if (rest.includes("C-u")) box = "";
       else if (rest.includes("--")) box = rest[rest.indexOf("--") + 1] ?? "";
-      else if (rest.includes("Enter")) { if (box) submitted.push(box); box = ""; }
+      else if (rest.includes("Enter")) {
+        if (box && opts.onSubmitAppend) appendFileSync(transcript, opts.onSubmitAppend);
+        if (box) submitted.push(box); box = "";
+      }
       return { stdout: "", exitCode: 0 };
     }
     if (a[0] === "capture-pane") { captures++; return { stdout: captures <= opts.busyPolls ? `w\n❯ ${box}\n  esc to interrupt\n` : `w\n❯ ${box}\n`, exitCode: 0 }; }
@@ -27,9 +32,11 @@ function harness(transcript: string, opts: { busyPolls: number }) {
 
 test("runTurn injects, lazily resolves the transcript, streams mapped events, ends with terminal done", async () => {
   const t = join(mkdtempSync(join(tmpdir(), "acp-tx-")), "t.jsonl"); writeFileSync(t, "");
-  const { rt, submitted } = harness(t, { busyPolls: 1 });
+  const { rt, submitted } = harness(t, {
+    busyPolls: 1,
+    onSubmitAppend: JSON.stringify({ type: "assistant", message: { content: [{ type: "text", text: "All green." }] } }) + "\n",
+  });
   const h = await rt.ensureSession({ sessionKey: "s", agent: "claude", mode: "persistent", cwd: "/w/proj" }); // handle transcriptPath="" (C2)
-  appendFileSync(t, JSON.stringify({ type: "assistant", message: { content: [{ type: "text", text: "All green." }] } }) + "\n");
   const events: any[] = [];
   for await (const e of rt.runTurn({ handle: h, text: "run the tests", requestId: "r1" })) events.push(e);
   expect(submitted).toEqual(["run the tests"]);                                        // injected
@@ -39,9 +46,11 @@ test("runTurn injects, lazily resolves the transcript, streams mapped events, en
 
 test("runTurn completes a short reply even when the pane is NEVER observed busy (C2 sawOutput path)", async () => {
   const t = join(mkdtempSync(join(tmpdir(), "acp-tx0-")), "t.jsonl"); writeFileSync(t, "");
-  const { rt } = harness(t, { busyPolls: 0 }); // pane is idle from the very first poll
+  const { rt } = harness(t, {
+    busyPolls: 0, // pane is idle from the very first poll
+    onSubmitAppend: JSON.stringify({ type: "assistant", message: { content: [{ type: "text", text: "quick" }] } }) + "\n",
+  });
   const h = await rt.ensureSession({ sessionKey: "s", agent: "claude", mode: "persistent", cwd: "/w/proj" });
-  appendFileSync(t, JSON.stringify({ type: "assistant", message: { content: [{ type: "text", text: "quick" }] } }) + "\n");
   const events: any[] = [];
   for await (const e of rt.runTurn({ handle: h, text: "hi", requestId: "r0" })) events.push(e);
   expect(events.some((e) => e.type === "text_delta" && e.text === "quick")).toBe(true);

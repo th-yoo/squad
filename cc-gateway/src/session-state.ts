@@ -11,13 +11,16 @@ export function decodeHandle(runtimeSessionName: string): AcpHandleState | null 
   } catch { return null; }
 }
 
-interface Entry { pane: string; transcriptPath: string; offset: number; }
+interface Entry { pane: string; transcriptPath: string; offset: number; spawnedAt: number; }
 export class SessionStore {
   private m = new Map<string, Entry>();
-  init(key: string, v: { pane: string; transcriptPath: string }) { this.m.set(key, { ...v, offset: 0 }); }
+  // spawnedAt gates transcript resolution: only files written at/after it belong to this session.
+  // 0 (adopt/rehydrate) accepts any existing transcript — offset handling must then skip history.
+  init(key: string, v: { pane: string; transcriptPath: string }, spawnedAt = 0) { this.m.set(key, { ...v, offset: 0, spawnedAt }); }
   get(key: string): Entry | undefined { return this.m.get(key); }
   offset(key: string): number { return this.m.get(key)?.offset ?? 0; }
   setOffset(key: string, n: number) { const e = this.m.get(key); if (e) e.offset = n; }
+  spawnedAt(key: string): number { return this.m.get(key)?.spawnedAt ?? 0; }
   drop(key: string) { this.m.delete(key); }
 }
 

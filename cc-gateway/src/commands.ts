@@ -32,6 +32,9 @@ export async function routeCommand(p: { cmd: string; args: string[] }, c: CmdCtx
     case "new": await manager.closeSession({ sessionKey, discardPersistentState: true, reason: "new" }); await manager.initializeSession({ sessionKey }); return { reply: "🆕 fresh session" };
     case "resume": {
       if (!p.args[0]) return { reply: "usage: `!resume <sessionId>`" };
+      // Close first: ensureSession only spawns when no pane exists, so resumeSessionId is
+      // silently ignored unless the live pane is recycled.
+      await manager.closeSession({ sessionKey, discardPersistentState: true, reason: "resume" });
       await manager.initializeSession({ sessionKey, resumeSessionId: p.args[0] });
       return { reply: `▶️ resumed ${p.args[0]}` };
     }

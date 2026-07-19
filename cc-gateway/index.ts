@@ -53,11 +53,20 @@ export default {
       const sessionKey: string | undefined = event.sessionKey; // OPTIONAL on the event
       if (!sessionKey) return { handled: true, text: "no active session here yet — send a message first" };
       const manager: any = getAcpSessionManager(); const sess = tmuxSessionName(sessionKey);
+      // sessionKey is agent:<id>:… — re-inits (!new/!resume) must re-supply the agent's configured
+      // cwd or the manager spawns the fresh claude in $HOME (untrusted dir, wrong transcripts).
+      const agentId = sessionKey.split(":")[1] ?? "";
+      const agentCwd = cfg?.agents?.list?.find((a: any) => a?.id === agentId)?.runtime?.acp?.cwd;
       const m = {
         cancelSession: (a: any) => manager.cancelSession({ cfg, ...a }),
         setSessionRuntimeMode: (a: any) => manager.setSessionRuntimeMode({ cfg, ...a }),
-        initializeSession: (a: any) => manager.initializeSession({ cfg, agent: "claude", mode: "persistent", ...a }),
-        closeSession: (a: any) => manager.closeSession({ cfg, ...a }),
+        initializeSession: (a: any) => manager.initializeSession({ cfg, agent: "claude", mode: "persistent", ...(agentCwd ? { cwd: agentCwd } : {}), ...a }),
+        closeSession: async (a: any) => {
+          await manager.closeSession({ cfg, allowBackendUnavailable: true, ...a });
+          // The manager fast-resets sessions without a stable ACP session id and never calls
+          // backend.close — kill the pane ourselves or !new leaves the old claude running.
+          if (a.discardPersistentState) tmuxRun(["kill-session", "-t", `=${sess}`]);
+        },
       };
       const pane = {
         snapshot: () => capturePane(tmuxRun, sess).split("\n").slice(-30).join("\n").slice(-3000),

@@ -65,10 +65,14 @@ export async function injectPrompt(
   // each attempt so a retry can never duplicate.
   await sleep(600);
   let typed = false;
-  for (let i = 0; i < 12; i++) {
+  // 40 attempts ≈ 22s: right after a trust-accept/boot the TUI draws its box but still swallows
+  // keystrokes for many seconds — a ~7s budget gave up while the pane was still initializing.
+  for (let i = 0; i < 40; i++) {
     // No ❯ box means a stray mode toggle (shell "!", slash menu) owns the composer from a previous
-    // failed attempt — Escape exits it; on a normal idle box Escape is a harmless clear.
-    if (!activeBox(capturePane(run, session))) {
+    // failed attempt — Escape exits it; on a normal idle box Escape is a harmless clear. Never
+    // Escape the trust dialog (Esc there cancels/exits claude) — waitForPrompt accepts it instead.
+    const screen = capturePane(run, session);
+    if (!activeBox(screen) && !TRUST_DIALOG.test(screen)) {
       run(["send-keys", "-t", session, "Escape"]);
       await sleep(150);
     }
@@ -141,7 +145,7 @@ export async function waitForPrompt(
   sleep: (ms: number) => Promise<void>, nowFn: () => number = Date.now,
 ): Promise<boolean> {
   let deadline = nowFn() + timeoutMs;
-  let trustAccepted = false;
+  let lastTrustPress = 0;
   while (true) {
     const screen = capturePane(run, session);
     if (isIdlePrompt(screen)) return true; // idle box, NOT mid-generation
@@ -149,9 +153,10 @@ export async function waitForPrompt(
     // timeout only bounds a NOT-busy, NOT-ready state (a stuck/blank startup) — reset it each time we
     // see progress so a message sent mid-turn queues until the turn finishes.
     if (isBusy(screen)) deadline = nowFn() + timeoutMs;
-    else if (!trustAccepted && TRUST_DIALOG.test(screen)) {
+    else if (TRUST_DIALOG.test(screen) && nowFn() - lastTrustPress > 2000) {
+      // Re-press while the dialog persists — a just-booting TUI can swallow the first Enter.
       run(["send-keys", "-t", session, "Enter"]); // accept the highlighted "Yes, I trust this folder"
-      trustAccepted = true;
+      lastTrustPress = nowFn();
     }
     if (nowFn() >= deadline) return false;
     await sleep(250);

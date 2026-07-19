@@ -1,11 +1,11 @@
 import type { Run } from "./run.ts";
-import { sessionExists, resolvePane, injectPrompt, capturePane, isBusy } from "./spawn.ts";
+import { sessionExists, resolvePane, injectPrompt, capturePane, isBusy, waitForPrompt } from "./spawn.ts";
 import { readNew } from "./tail.ts";
 import { SessionStore, encodeHandle, decodeHandle, tmuxSessionName } from "./session-state.ts";
 import { writeMode } from "./policy.ts";
 import { mapTranscriptLine } from "./events.ts";
 import type { AcpEvent } from "./acp-types.ts";
-import { existsSync } from "node:fs";
+import { existsSync, statSync } from "node:fs";
 
 export interface RuntimeDeps {
   run: Run; home: string; stateDir: string;
@@ -27,13 +27,15 @@ export function buildRuntime(deps: RuntimeDeps) {
     const args = input.resumeSessionId ? ["--resume", input.resumeSessionId] : [];
     // spawn.ts's spawnClaudeSession hard-codes the SLACK_GATEWAY_SESSION marker, so we new-session
     // directly to set the ACP_TMUX_SESSION_KEY marker the PreToolUse hook gates on.
+    let spawnedAt = 0; // adopting an existing pane: any existing transcript may be the live one
     if (!sessionExists(deps.run, sess)) {
+      spawnedAt = Date.now(); // fresh spawn: only transcripts written from now on are this session's
       deps.run(["new-session", "-d", "-s", sess, "-c", input.cwd ?? deps.home, "-e", `ACP_TMUX_SESSION_KEY=${input.sessionKey}`, "claude", ...args]);
     }
     const pane = resolvePane(deps.run, sess);
     // C2: do NOT eagerly resolve the transcript — Claude Code writes <uuid>.jsonl lazily (often only
     // after the first prompt). runTurn re-resolves it. Store "" (a valid decodable string).
-    store.init(input.sessionKey, { pane, transcriptPath: "" });
+    store.init(input.sessionKey, { pane, transcriptPath: "" }, spawnedAt);
     return { sessionKey: input.sessionKey, backend: BACKEND_ID, runtimeSessionName: encodeHandle({ pane, transcriptPath: "" }), cwd: input.cwd };
   }
 
@@ -60,17 +62,35 @@ export function buildRuntime(deps: RuntimeDeps) {
     if (!st) { yield { type: "error", message: "no session handle" }; yield { type: "done", stopReason: "failed" }; return; }
     const key = input.handle.sessionKey;
     if (!store.get(key)) store.init(key, { pane: st.pane, transcriptPath: st.transcriptPath }); // rehydrate after restart
+    // A fresh spawn may sit on the trust dialog or a still-painting TUI — waitForPrompt accepts the
+    // dialog and holds until the input box is ready (injectPrompt alone would fail the turn).
+    await waitForPrompt(deps.run, tmuxSessionName(key), deps.promptTimeoutMs, deps.sleep);
+    const spawnedAt = store.spawnedAt(key);
+    // Adopting a live session (spawnedAt 0): resolve its transcript BEFORE the prompt lands and
+    // start past the existing content — offset 0 on a pre-existing file replays whole-session
+    // history into this turn's stream (the "duplicated previous reply" bug).
+    let tpath = store.get(key)!.transcriptPath;
+    if ((!tpath || !existsSync(tpath)) && spawnedAt === 0) {
+      const cand = deps.findTranscript(input.handle.cwd ?? deps.home, key);
+      if (cand && !cand.endsWith("/pending.jsonl") && existsSync(cand)) {
+        tpath = cand; store.get(key)!.transcriptPath = cand;
+        store.setOffset(key, statSync(cand).size);
+      }
+    }
     if (!(await injectPrompt(deps.run, tmuxSessionName(key), input.text, deps.sleep))) {
       yield { type: "error", message: "could not submit prompt to pane" }; yield { type: "done", stopReason: "failed" }; return;
     }
     let sawBusy = false, sawOutput = false, idle = 0, polls = 0;
-    let tpath = store.get(key)!.transcriptPath;
     while (polls++ < MAX_POLLS) {
       if (input.signal?.aborted) { yield { type: "done", stopReason: "cancelled" }; return; }
       // C2: lazily (re)resolve the transcript until a real file exists — fixes the first-turn race.
+      // Fresh spawns only accept files written at/after spawnedAt: the mtime gate rejects an older
+      // session's transcript (post-!new the newest .jsonl is the KILLED session's — the wrong one).
       if (!tpath || tpath.endsWith("/pending.jsonl") || !existsSync(tpath)) {
         const cand = deps.findTranscript(input.handle.cwd ?? deps.home, key);
-        if (cand && !cand.endsWith("/pending.jsonl") && existsSync(cand)) { tpath = cand; store.get(key)!.transcriptPath = cand; }
+        if (cand && !cand.endsWith("/pending.jsonl") && existsSync(cand) && statSync(cand).mtimeMs >= spawnedAt) {
+          tpath = cand; store.get(key)!.transcriptPath = cand;
+        }
       }
       if (tpath && existsSync(tpath)) {
         const r = await readNew(tpath, store.offset(key));
