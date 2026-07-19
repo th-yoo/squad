@@ -49,8 +49,12 @@ A third-party OpenClaw plugin that at service start calls
   `tail.ts` + `render.ts` + the Stop/offset logic from `index.ts::pumpOnce`.
 - **`cancel(input)`** (required) — `tmux send-keys Escape`.
 - **`close(input)`** (required) — optional `tmux kill-session` when `discardPersistentState`.
-- Optional: `getStatus` (pane liveness / offset), `doctor` (`claude --version` + tmux probe),
-  `getCapabilities` → `{controls: []}` (permissions handled in-pane, see below).
+- **`setMode(input)` / `setConfigOption(input)`** — implemented (not left optional) so `!auto` flows
+  through ACP rather than a side hack (see **`!auto` via the ACP packet** below).
+- **`getCapabilities`** — advertise the permission control so the gateway knows `!auto` is supported:
+  `{ modes: ["normal","auto"], controls: ["set_mode"] }` (exact `AcpRuntimeCapabilities` field names
+  confirmed in Task 1). Emit a `current_mode_update` `status` event whenever the mode changes.
+- Optional: `getStatus` (pane liveness / offset), `doctor` (`claude --version` + tmux probe).
 
 **Transcript JSONL → `AcpRuntimeEvent` mapping** (the 5-event union is narrower than raw ACP):
 | Transcript line | Event |
@@ -67,10 +71,32 @@ There is no dedicated `tool_result` event — a completed tool is a second `tool
 sessions, gated like our current `SLACK_GATEWAY_SESSION` marker) signals `done`; offset tracking (as in
 `pumpOnce`) prevents replaying prior turns.
 
-**Permissions:** the ACP event union has **no permission member** — the reference backend answers the
-adapter's permission RPC from a static policy. So `acp-tmux` handles permissions **in-pane** via a
-PreToolUse hook auto-allow/deny (our existing `gateway-approve.sh` pattern), controlled by `!auto`.
-We do NOT surface permission prompts through ACP (no channel for it).
+**`!auto` via the ACP packet (request/response).** The permission *mode* is carried through ACP's own
+control channel, not an in-pane side hack:
+
+```
+Slack "!auto on"
+  → cc-commands inbound_claim
+  → manager.setSessionRuntimeMode({ sessionKey, runtimeMode:"auto" })   // gateway → backend REQUEST
+  → acp-tmux backend.setMode({ handle, mode:"auto" })                    // our packet handler
+        · flips this session's PreToolUse policy to approve-all (writes the per-session
+          gateway-approve state the hook reads; scoped by the SLACK_GATEWAY_SESSION-style marker)
+        · (optionally Shift+Tab the pane to reflect CC's own auto-accept where it maps)
+  → RESPONSE: resolve setMode, and emit { type:"status", tag:"current_mode_update", text:"auto" }
+```
+
+So the request is the ACP `session/set_mode` (or `session/set_config_option` for a finer
+`permissionProfile`) handled by our backend's `setMode`/`setConfigOption`; the response is the resolved
+call plus a `current_mode_update` event that confirms the new mode back to the user. Modes:
+`"normal"` (PreToolUse asks/denies per policy) ↔ `"auto"` (approve-all), matching acpx's
+`permissionMode` semantics (`approve-all | approve-reads | deny-all`).
+
+**Enforcement** still happens in-pane (the PreToolUse hook is what actually allows/denies the tool),
+but the **control** is a first-class ACP request/response — so `!auto` is protocol-native, survives
+restarts via session state, and could later be driven by any ACP client, not just our commands.
+
+**Not in v1:** *per-tool interactive* approval (a Slack prompt per tool call) — the ACP event union has
+no per-request permission member, so individual approvals aren't surfaced; only the mode toggle is.
 
 ### 4. `cc-commands` plugin (OUR code — small)
 A hook-only plugin (`definePluginEntry` + `api.on("inbound_claim", …)`). `!`-prefixed (not `/`) tokens
