@@ -87,7 +87,7 @@ export async function routeCommand(p: { cmd: string; args: string[] }, c: CmdCtx
     case "status": {
       const s = c.sessionInfo?.();
       if (!s) return { reply: "no live session info — is the pane running? (`!screen` shows the raw pane)" };
-      const kt = (n: number) => (n >= 1000 ? `${(n / 1000).toFixed(1)}k` : String(n));
+      const kt = (n: number) => (n >= 1_000_000 ? `${(n / 1_000_000).toFixed(1)}M` : n >= 1000 ? `${(n / 1000).toFixed(1)}k` : String(n));
       const context = s.contextTokens === null
         ? "context: (no reply yet)"
         : `context: ${kt(s.contextTokens)}/${kt(s.contextWindow)} tokens (${Math.round((s.contextTokens / s.contextWindow) * 100)}%)`;

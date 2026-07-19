@@ -35,6 +35,17 @@ const lastAssistantMeta = (path: string): { tokens: number | null; model: string
   return out;
 };
 
+// Context window for the session's model. Fable 5 / Mythos 5 are 1M by default (API max = default);
+// for other models Claude Code runs 200k unless the settings model carries the "[1m]" opt-in suffix.
+const contextWindowFor = (model: string, home: string): number => {
+  if (model.startsWith("claude-fable-5") || model.startsWith("claude-mythos-5")) return 1_000_000;
+  try {
+    const s = JSON.parse(readFileSync(`${home}/.claude/settings.json`, "utf8"));
+    if (typeof s.model === "string" && s.model.includes("[1m]") && s.model.startsWith(model)) return 1_000_000;
+  } catch {}
+  return 200_000;
+};
+
 const gitBranch = (cwd: string): string => {
   try {
     const head = readFileSync(`${cwd}/.git/HEAD`, "utf8").trim();
@@ -157,7 +168,7 @@ export default {
             sessionId: j.sessionId, name: String(j.name ?? ""), status: String(j.status ?? ""),
             model: meta.model,
             contextTokens: meta.tokens,
-            contextWindow: 200_000,
+            contextWindow: contextWindowFor(meta.model, home),
             auto: readMode(stateDir, sessionKey) === "auto",
           };
         } catch { return null; }
