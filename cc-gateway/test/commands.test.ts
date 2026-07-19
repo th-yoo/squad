@@ -120,7 +120,7 @@ test("!screen returns the pane snapshot", async () => {
 
 test("!status summarizes repo, session, context usage, and auto-approve", async () => {
   const { c } = ctx();
-  const withInfo = { ...c, sessionInfo: () => ({
+  const withInfo = { ...c, sessionInfo: async () => ({
     cwd: "/z2/squad", branch: "feat/cc-gateway",
     sessionId: "ab96066f", name: "squad-f1", status: "idle", model: "claude-fable-5",
     contextTokens: 32294, contextWindow: 1_000_000, auto: true,

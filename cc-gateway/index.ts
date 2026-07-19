@@ -2,6 +2,7 @@
 import { registerAcpRuntimeBackend, unregisterAcpRuntimeBackend, tryDispatchAcpReplyHook } from "openclaw/plugin-sdk/acp-runtime-backend";
 import { getAcpSessionManager } from "openclaw/plugin-sdk/acp-runtime";
 import { homedir } from "node:os";
+import { spawnSync } from "node:child_process";
 import { readdirSync, statSync, openSync, readSync, closeSync, mkdirSync, readFileSync } from "node:fs";
 import { tmuxRun, capturePane } from "./src/spawn.ts";
 import { encodeWorkdir } from "./src/sessions.ts";
@@ -35,15 +36,41 @@ const lastAssistantMeta = (path: string): { tokens: number | null; model: string
   return out;
 };
 
-// Context window for the session's model. Fable 5 / Mythos 5 are 1M by default (API max = default);
-// for other models Claude Code runs 200k unless the settings model carries the "[1m]" opt-in suffix.
-const contextWindowFor = (model: string, home: string): number => {
-  if (model.startsWith("claude-fable-5") || model.startsWith("claude-mythos-5")) return 1_000_000;
+// Authoritative context window from the Models API (max_input_tokens), authenticated with
+// Claude Code's own OAuth token from the macOS keychain. Cached per model for the process
+// lifetime; null on any failure (no keychain, offline, non-mac) → static fallback below.
+const windowCache = new Map<string, number>();
+const apiMaxInputTokens = async (model: string): Promise<number | null> => {
+  if (windowCache.has(model)) return windowCache.get(model)!;
   try {
-    const s = JSON.parse(readFileSync(`${home}/.claude/settings.json`, "utf8"));
-    if (typeof s.model === "string" && s.model.includes("[1m]") && s.model.startsWith(model)) return 1_000_000;
-  } catch {}
-  return 200_000;
+    const raw = spawnSync("security", ["find-generic-password", "-s", "Claude Code-credentials", "-w"], { encoding: "utf8" }).stdout;
+    const tok = JSON.parse(raw)?.claudeAiOauth?.accessToken;
+    if (typeof tok !== "string") return null;
+    const r = await fetch(`https://api.anthropic.com/v1/models/${model}`, {
+      headers: { Authorization: `Bearer ${tok}`, "anthropic-version": "2023-06-01", "anthropic-beta": "oauth-2025-04-20" },
+      signal: AbortSignal.timeout(5000),
+    });
+    if (!r.ok) return null;
+    const j: any = await r.json();
+    if (typeof j?.max_input_tokens !== "number") return null;
+    windowCache.set(model, j.max_input_tokens);
+    return j.max_input_tokens;
+  } catch { return null; }
+};
+
+// Effective window for the CC session: Fable 5 / Mythos 5 run at the API max by default; other
+// models run 200k in Claude Code unless the settings model carries the "[1m]" opt-in suffix.
+const contextWindowFor = async (model: string, home: string): Promise<number> => {
+  const apiMax = await apiMaxInputTokens(model);
+  let oneM = model.startsWith("claude-fable-5") || model.startsWith("claude-mythos-5");
+  if (!oneM) {
+    try {
+      const s = JSON.parse(readFileSync(`${home}/.claude/settings.json`, "utf8"));
+      oneM = typeof s.model === "string" && s.model.includes("[1m]") && s.model.startsWith(model);
+    } catch {}
+  }
+  if (oneM) return apiMax ?? 1_000_000;
+  return Math.min(apiMax ?? 200_000, 200_000);
 };
 
 const gitBranch = (cwd: string): string => {
@@ -154,7 +181,7 @@ export default {
         if (!abs.startsWith("/")) return null;
         try { mkdirSync(abs, { recursive: true }); return abs; } catch { return null; }
       };
-      const sessionInfo = () => {
+      const sessionInfo = async () => {
         const r = tmuxRun(["display-message", "-p", "-t", sess, "#{pane_pid}"]);
         const pid = r.exitCode === 0 ? r.stdout.trim() : "";
         if (!/^\d+$/.test(pid)) return null;
@@ -168,7 +195,7 @@ export default {
             sessionId: j.sessionId, name: String(j.name ?? ""), status: String(j.status ?? ""),
             model: meta.model,
             contextTokens: meta.tokens,
-            contextWindow: contextWindowFor(meta.model, home),
+            contextWindow: await contextWindowFor(meta.model, home),
             auto: readMode(stateDir, sessionKey) === "auto",
           };
         } catch { return null; }

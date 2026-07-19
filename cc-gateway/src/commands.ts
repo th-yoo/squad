@@ -20,7 +20,7 @@ export interface CmdCtx {
   listSessions?: () => SessionInfo[];
   rooms?: () => RoomInfo[];                       // configured agents.list projects
   resolvePath?: (p: string) => string | null;     // expand ~, mkdir -p, return abs path (null = invalid)
-  sessionInfo?: () => StatusInfo | null;          // live pane claude introspection
+  sessionInfo?: () => StatusInfo | null | Promise<StatusInfo | null>; // live pane claude introspection
 }
 export interface CmdOutcome { reply: string; }
 
@@ -85,7 +85,7 @@ export async function routeCommand(p: { cmd: string; args: string[] }, c: CmdCtx
       return { reply: `▶️ resumed ${p.args[0]}` };
     }
     case "status": {
-      const s = c.sessionInfo?.();
+      const s = await c.sessionInfo?.();
       if (!s) return { reply: "no live session info — is the pane running? (`!screen` shows the raw pane)" };
       const kt = (n: number) => (n >= 1_000_000 ? `${(n / 1_000_000).toFixed(1)}M` : n >= 1000 ? `${(n / 1000).toFixed(1)}k` : String(n));
       const context = s.contextTokens === null
