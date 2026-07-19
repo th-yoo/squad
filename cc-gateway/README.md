@@ -49,13 +49,30 @@ launchctl bootstrap gui/501 scripts/com.squad.ccacp.plist   # as a service
 | `!help` | list commands |
 | `!auto on\|off` | tool auto-approve via ACP `session/set_mode` (`auto` = approve-all) |
 | `!stop` | interrupt the current turn (Esc) |
-| `!new` | start a fresh session |
-| `!resume <id>` | resume a past session |
+| `!new [path]` | fresh session — optionally in another directory (`~` ok, mkdir -p) |
+| `!resume [id]` | list recent sessions / resume one |
+| `!use [room]` | list configured rooms (`agents.list`) / switch the pane to one |
 | `!status` | pane snapshot |
 | `!keys <k>…` | raw tmux keys |
 | `!mode` | cycle Claude Code permission mode (Shift+Tab) |
 
 `tmux attach -t cc_<sessionKey>` to watch or take over the live claude pane.
+
+## Installer
+
+```
+bun run installer            # TUI: ↑/↓ move · space toggle · i/u all · enter apply · q quit
+bun scripts/installer.ts --status         # read-only state
+bun scripts/installer.ts --install-all    # headless converge
+bun scripts/installer.ts --uninstall-all
+```
+
+Manages the pieces that live outside this repo — each shown ●/○ and converged individually:
+launchd service `com.squad.ccacp`, the `!auto` approve hook in `~/.claude/settings.json`
+(PreToolUse → `hooks/acp-approve.sh`), the openclaw plugin link in `~/.openclaw-ccacp/openclaw.json`,
+and (uninstall only) any running `cc_*` tmux panes. Mutated JSON files get a timestamped
+`.bak-ccacp-*` backup next to them; config changes restart the gateway automatically. Slack app
+tokens (`~/.squad/ccacp-slack.env`) and the profile's channel/binding config are not touched.
 
 ## Permission behavior (important)
 
