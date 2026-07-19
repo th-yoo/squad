@@ -3,7 +3,8 @@ import { registerAcpRuntimeBackend, unregisterAcpRuntimeBackend, tryDispatchAcpR
 import { getAcpSessionManager } from "openclaw/plugin-sdk/acp-runtime";
 import { homedir } from "node:os";
 import { spawnSync } from "node:child_process";
-import { readdirSync, statSync, openSync, readSync, closeSync, mkdirSync, readFileSync } from "node:fs";
+import { readdirSync, statSync, openSync, readSync, closeSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { dirname } from "node:path";
 import { tmuxRun, capturePane } from "./src/spawn.ts";
 import { encodeWorkdir } from "./src/sessions.ts";
 import { tmuxSessionName } from "./src/session-state.ts";
@@ -37,11 +38,17 @@ const lastAssistantMeta = (path: string): { tokens: number | null; model: string
 };
 
 // Authoritative context window from the Models API (max_input_tokens), authenticated with
-// Claude Code's own OAuth token from the macOS keychain. Cached per model for the process
-// lifetime; null on any failure (no keychain, offline, non-mac) → static fallback below.
+// Claude Code's own OAuth token from the macOS keychain. Model windows are immutable per
+// model id, so results persist to disk — the API is only called for a model never seen
+// before (memory → model-windows.json → API). null on any failure → static fallback below.
 const windowCache = new Map<string, number>();
-const apiMaxInputTokens = async (model: string): Promise<number | null> => {
+const windowsFile = (home: string) =>
+  `${process.env.OPENCLAW_STATE_DIR ?? `${home}/.openclaw-ccacp`}/acp-tmux/model-windows.json`;
+const apiMaxInputTokens = async (model: string, home: string): Promise<number | null> => {
   if (windowCache.has(model)) return windowCache.get(model)!;
+  let saved: Record<string, number> = {};
+  try { saved = JSON.parse(readFileSync(windowsFile(home), "utf8")); } catch {}
+  if (typeof saved[model] === "number") { windowCache.set(model, saved[model]); return saved[model]; }
   try {
     const raw = spawnSync("security", ["find-generic-password", "-s", "Claude Code-credentials", "-w"], { encoding: "utf8" }).stdout;
     const tok = JSON.parse(raw)?.claudeAiOauth?.accessToken;
@@ -54,6 +61,10 @@ const apiMaxInputTokens = async (model: string): Promise<number | null> => {
     const j: any = await r.json();
     if (typeof j?.max_input_tokens !== "number") return null;
     windowCache.set(model, j.max_input_tokens);
+    try {
+      mkdirSync(dirname(windowsFile(home)), { recursive: true });
+      writeFileSync(windowsFile(home), JSON.stringify({ ...saved, [model]: j.max_input_tokens }, null, 2) + "\n");
+    } catch {}
     return j.max_input_tokens;
   } catch { return null; }
 };
@@ -61,7 +72,7 @@ const apiMaxInputTokens = async (model: string): Promise<number | null> => {
 // Effective window for the CC session: Fable 5 / Mythos 5 run at the API max by default; other
 // models run 200k in Claude Code unless the settings model carries the "[1m]" opt-in suffix.
 const contextWindowFor = async (model: string, home: string): Promise<number> => {
-  const apiMax = await apiMaxInputTokens(model);
+  const apiMax = await apiMaxInputTokens(model, home);
   let oneM = model.startsWith("claude-fable-5") || model.startsWith("claude-mythos-5");
   if (!oneM) {
     try {
