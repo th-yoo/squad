@@ -265,11 +265,3 @@ test("squad goose is idempotent and never clobbers an existing .goosehints", asy
   expect(after2.match(/# squad-member:goosebot:room1/g)!.length).toBe(1); // no duplicate
 });
 
-test("gateway noun in main is a usage stub (serve is dispatched by the binary wrapper, like `serve`)", async () => {
-  const { run } = harness();
-  for (const argv of [["gateway"], ["gateway", "wat"], ["gateway", "serve"]]) {
-    const r = await run(argv);
-    expect(r.code).toBe(1);
-    expect(r.out).toContain("usage: squad gateway serve");
-  }
-});

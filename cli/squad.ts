@@ -116,10 +116,6 @@ export async function main(
     return { code: 0, out: "", exec: [env.GOOSE_BIN ?? "goose", "session"] }; // GOOSE_BIN overrides PATH lookup
   }
 
-  // squad gateway serve — slack-gateway daemon. Dispatched in the import.meta.main wrapper (same
-  // pattern as `serve`, so it works from the compiled binary); main only knows the usage line.
-  if (noun === "gateway") return { code: 1, out: "usage: squad gateway serve" };
-
   if (noun === "room") {
     const room = positional[2];
     if (verb === "ls") return dumpGet(await get("/groups"));
@@ -197,10 +193,6 @@ if (import.meta.main) {
     const { boot } = await import("../src/index.ts");
     const { loadConfig } = await import("../src/config.ts");
     await boot(loadConfig());
-  } else if (argv[0] === "gateway" && argv[1] === "serve") {
-    // slack-gateway daemon: separate process from the bus by design (spec: two processes).
-    const { gatewayMain } = await import("../src/gateway/index.ts");
-    await gatewayMain();
   } else {
     const { homeFrom, ensureServer } = await import("../src/serverLifecycle.ts");
     const home = homeFrom(process.env);
