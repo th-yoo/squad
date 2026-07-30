@@ -31,3 +31,4 @@ bin/
 
 # stray atomic-write temp (predates squad work; keep on disk, never track)
 src/db.ts.tmp.*
+.km/
